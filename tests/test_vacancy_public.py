@@ -26,6 +26,7 @@ class VacancyPublicTests(unittest.TestCase):
         with cls.module.get_db() as conn:
             cls.owner = conn.execute("SELECT id FROM users WHERE role='owner' LIMIT 1").fetchone()[0]
             cls.other_owner = conn.execute("INSERT INTO users(username,password_hash,role,full_name) VALUES('card-test-owner','unused','owner','Test')").lastrowid
+            cls.director = conn.execute("INSERT INTO users(username,password_hash,role,full_name) VALUES('vacancy-director','unused','director','Director')").lastrowid
             conn.commit()
 
     @classmethod
@@ -203,6 +204,114 @@ class VacancyPublicTests(unittest.TestCase):
         self.client.post(f'/vacancies/settings/position/{self.pos["id"]}/delete')
         with self.module.get_db() as conn:
             self.assertIsNone(conn.execute('SELECT 1 FROM job_position_cards WHERE position_id=?', (self.pos['id'],)).fetchone())
+
+    def seed_access_applications(self):
+        with self.module.get_db() as conn:
+            self.module._ensure_job_defaults(conn, self.other_owner)
+            conn.execute("INSERT INTO job_positions(owner_id,code,name) VALUES(?, 'custom-manager', '  УПРАВЛЯЮЩИЙ  ')", (self.owner,))
+            conn.execute("UPDATE job_positions SET is_active=0 WHERE code='kitchen'")
+            positions = conn.execute('SELECT * FROM job_positions ORDER BY id').fetchall()
+            applications = []
+            for pos in positions:
+                app_id = conn.execute(
+                    "INSERT INTO job_applications(owner_id,position_id,full_name,phone) VALUES(?,?,?,?)",
+                    (pos['owner_id'], pos['id'], f"Candidate-{pos['id']}", '+79990000000')
+                ).lastrowid
+                applications.append((dict(pos), app_id))
+            conn.commit()
+        return applications
+
+    def login_as(self, user_id, role):
+        with self.client.session_transaction() as session:
+            session.clear()
+            session.update(user_id=user_id, role=role)
+
+    def test_director_sees_all_non_manager_applications(self):
+        applications = self.seed_access_applications()
+        self.login_as(self.director, 'director')
+        home = self.client.get('/vacancies')
+        self.assertEqual(home.status_code, 200)
+        html = home.get_data(as_text=True)
+        self.assertIn('href="/vacancies"', html)
+        self.assertNotIn('Настройка формы', html)
+        self.assertNotIn('Настроить вопросы', html)
+        self.assertNotIn(self.token, html)
+        for pos, app_id in applications:
+            restricted = pos['code'] in ('manager', 'custom-manager')
+            with self.subTest(position=pos['id']):
+                self.assertEqual(f'value="position-{pos["id"]}"' in html, not restricted)
+                page = self.client.get(f'/vacancies?tab=position-{pos["id"]}').get_data(as_text=True)
+                self.assertEqual(f'Candidate-{pos["id"]}<' in page, not restricted)
+                self.assertEqual(f'action="/vacancies/application/{app_id}/note"' in page, not restricted)
+        manager_page = self.client.get('/vacancies?tab=manager').get_data(as_text=True)
+        for pos, _app_id in applications:
+            if pos['code'] in ('manager', 'custom-manager'):
+                self.assertNotIn(f'Candidate-{pos["id"]}<', manager_page)
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM job_positions WHERE owner_id=?', (self.director,)).fetchone()[0], 0)
+            self.assertIsNone(conn.execute('SELECT 1 FROM job_vacancy_tokens WHERE owner_id=?', (self.director,)).fetchone())
+
+    def test_director_application_actions_enforce_same_scope(self):
+        applications = self.seed_access_applications()
+        self.login_as(self.director, 'director')
+        for pos, app_id in applications:
+            restricted = pos['code'] in ('manager', 'custom-manager')
+            tab = f'position-{pos["id"]}'
+            for action, data in [('status', {'status': 'invited'}), ('note', {'internal_note': 'Позвонить'})]:
+                with self.subTest(position=pos['id'], action=action):
+                    response = self.client.post(f'/vacancies/application/{app_id}/{action}', data={**data, 'tab': tab})
+                    self.assertEqual(response.status_code, 404 if restricted else 302)
+                    if not restricted:
+                        self.assertIn('tab='+tab, response.location)
+            with self.module.get_db() as conn:
+                row = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
+                self.assertEqual(row['status'], 'new' if restricted else 'invited')
+                self.assertEqual(row['internal_note'], '' if restricted else 'Позвонить')
+            response = self.client.post(f'/vacancies/application/{app_id}/delete', data={'tab': tab})
+            self.assertEqual(response.status_code, 404 if restricted else 302)
+            with self.module.get_db() as conn:
+                self.assertEqual(conn.execute('SELECT 1 FROM job_applications WHERE id=?', (app_id,)).fetchone() is not None, restricted)
+
+    def test_director_cannot_configure_forms_even_by_direct_request(self):
+        self.login_as(self.director, 'director')
+        self.assertEqual(self.client.get('/vacancies?tab=settings').status_code, 403)
+        # Exercise every settings endpoint so new access cannot bypass owner checks.
+        for rule in self.app.url_map.iter_rules():
+            if not rule.rule.startswith('/vacancies/settings/'):
+                continue
+            url = rule.rule.replace('<int:pos_id>', str(self.pos['id'])).replace('<int:field_id>', '1')
+            with self.subTest(url=url):
+                response = self.client.post(url, data={'name': 'Changed', 'label': 'Changed'}) if 'POST' in rule.methods else self.client.get(url)
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response.location, '/dashboard')
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM job_positions').fetchone()[0], len(self.positions))
+            self.assertEqual(conn.execute('SELECT token FROM job_vacancy_tokens WHERE owner_id=?', (self.owner,)).fetchone()[0], self.token)
+
+    def test_owner_scope_and_other_roles_unchanged(self):
+        applications = self.seed_access_applications()
+        manager = next((pos, app_id) for pos, app_id in applications if pos['owner_id'] == self.owner and pos['code'] == 'manager')
+        self.assertIn(f'Candidate-{manager[0]["id"]}<', self.client.get('/vacancies?tab=manager').get_data(as_text=True))
+        foreign = next(app_id for pos, app_id in applications if pos['owner_id'] == self.other_owner)
+        for action, data in [('status', {'status': 'hired'}), ('note', {'internal_note': 'Forbidden'}), ('delete', {})]:
+            self.assertEqual(self.client.post(f'/vacancies/application/{foreign}/{action}', data=data).status_code, 404)
+        for role in ('admin', 'callcenter'):
+            self.login_as(self.director, role)
+            self.assertEqual(self.client.get('/vacancies').status_code, 302)
+            self.assertEqual(self.client.post(f'/vacancies/application/{manager[1]}/delete').status_code, 302)
+        with self.client.session_transaction() as session:
+            session.clear()
+        self.assertEqual(self.client.get('/vacancies').status_code, 302)
+
+    def test_director_empty_list_does_not_seed_own_vacancies(self):
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE job_positions SET name='Управляющий'")
+            conn.commit()
+        self.login_as(self.director, 'director')
+        page = self.client.get('/vacancies')
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('Нет доступных вакансий.', page.get_data(as_text=True))
+        self.assertNotIn('Настройка формы', page.get_data(as_text=True))
 
 
 if __name__ == '__main__':

@@ -33,7 +33,7 @@ import sber_api
 # (most likely due to a circular import)" — прогреваем здесь же, заранее.
 import _strptime
 import messenger_api
-from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, g, Response
+from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, g, Response, abort
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 import sqlite3
@@ -3130,8 +3130,10 @@ def item_visible(item_code):
     Если у пункта есть подпункты (MENU_SUBITEMS) — виден, если разрешён весь
     раздел целиком, либо доступ дан хотя бы на один подпункт (см. subitem_visible)."""
     role = session.get('role')
-    if item_code in ('senler', 'vacancies'):
+    if item_code == 'senler':
         return role == 'owner'
+    if item_code == 'vacancies':
+        return role in ('owner', 'director')
     if role == 'owner':
         return True
     if role not in ROLE_CONFIGURABLE:
@@ -20671,10 +20673,38 @@ senler_service = register_senler(app, get_db, DATABASE, item_visible)
 
 
 # ─── Вакансии/отклики ────────────────────────────────────────────────────────
-# Раздел виден только владельцу (item_visible('vacancies') == role=='owner') и
-# изолирован по owner_id=session['user_id'] — первый шаг к мультидоступу
-# (см. DEFAULT_JOB_POSITIONS выше): другой владелец видит и настраивает
-# полностью свой набор позиций/вопросов/заявок, не пересекаясь с этим.
+# Владельцы работают со своими вакансиями; управляющие видят отклики общей CRM,
+# кроме вакансии управляющего. Конструктор формы доступен только владельцу.
+
+
+def _job_visible_positions(conn):
+    if session.get('role') == 'owner':
+        rows = conn.execute(
+            'SELECT * FROM job_positions WHERE owner_id=? ORDER BY sort_order, name',
+            (session['user_id'],)
+        ).fetchall()
+    elif session.get('role') == 'director':
+        rows = conn.execute(
+            "SELECT p.* FROM job_positions p JOIN users u ON u.id=p.owner_id "
+            "WHERE u.role='owner' ORDER BY p.sort_order, p.name, p.id"
+        ).fetchall()
+        rows = [p for p in rows if p['code'].strip().casefold() != 'manager'
+                and p['name'].strip().casefold() != 'управляющий']
+    else:
+        rows = []
+    # ID различает одинаковые коды вакансий у разных владельцев.
+    return [dict(p, tab_code=(p['code'] if session.get('role') == 'owner'
+                             else f"position-{p['id']}")) for p in rows]
+
+
+def _job_accessible_application(conn, app_id):
+    application = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
+    positions = _job_visible_positions(conn)
+    if not application or not any(p['id'] == application['position_id']
+                                  and p['owner_id'] == application['owner_id'] for p in positions):
+        abort(404)
+    return application
+
 
 JOB_STATUS_LABELS = {
     'new':         ('Новая',      'primary'),
@@ -20690,24 +20720,25 @@ JOB_STATUS_LABELS = {
 @menu_permission_required('vacancies')
 def vacancies():
     owner_id = session['user_id']
+    can_configure = session.get('role') == 'owner'
+    if request.args.get('tab') == 'settings' and not can_configure:
+        abort(403)
     with get_db() as conn:
-        _ensure_job_defaults(conn, owner_id)
-        positions = conn.execute(
-            'SELECT * FROM job_positions WHERE owner_id=? ORDER BY sort_order, name',
-            (owner_id,)
-        ).fetchall()
+        if can_configure:
+            _ensure_job_defaults(conn, owner_id)
+        positions = _job_visible_positions(conn)
 
-        tab_codes = [p['code'] for p in positions] + ['settings', 'applications']
-        active_tab = request.args.get('tab') or (positions[0]['code'] if positions else 'settings')
+        tab_codes = [p['tab_code'] for p in positions] + (['settings'] if can_configure else []) + ['applications']
+        active_tab = request.args.get('tab') or tab_codes[0]
         if active_tab not in tab_codes:
             active_tab = tab_codes[0]
 
         applications = []
-        current_position = next((p for p in positions if p['code'] == active_tab), None)
+        current_position = next((p for p in positions if p['tab_code'] == active_tab), None)
         if current_position:
             apps = conn.execute(
                 'SELECT * FROM job_applications WHERE owner_id=? AND position_id=? ORDER BY created_at DESC',
-                (owner_id, current_position['id'])
+                (current_position['owner_id'], current_position['id'])
             ).fetchall()
             values_by_app = {}
             if apps:
@@ -20749,7 +20780,7 @@ def vacancies():
         )
         if settings_section not in ('common', 'publish') and settings_position is None:
             settings_section = 'common'
-        token = _job_vacancy_token(conn, owner_id)
+        token = _job_vacancy_token(conn, owner_id) if can_configure else None
         branches = conn.execute('SELECT id, name FROM branches WHERE is_active=1 ORDER BY name').fetchall()
         vacancy_settings = _job_vacancy_settings(conn, owner_id)
 
@@ -20760,13 +20791,13 @@ def vacancies():
         settings_section=settings_section, settings_position=settings_position,
         position_cards=position_cards, card_descriptions=JOB_CARD_DESCRIPTIONS,
         branches=branches, vacancy_settings=vacancy_settings,
-        token=token, base_url=request.host_url.rstrip('/'), status_labels=JOB_STATUS_LABELS,
+        token=token, can_configure=can_configure, base_url=request.host_url.rstrip('/'), status_labels=JOB_STATUS_LABELS,
     )
 
 
 @app.route('/vacancies/settings/public-page', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_public_page_settings():
     owner_id = session['user_id']
     intro_title = request.form.get('intro_title', '').strip()
@@ -20792,9 +20823,10 @@ def vacancy_application_status(app_id):
     tab = request.form.get('tab', '')
     if status in JOB_STATUS_LABELS:
         with get_db() as conn:
+            application = _job_accessible_application(conn, app_id)
             conn.execute(
                 'UPDATE job_applications SET status=? WHERE id=? AND owner_id=?',
-                (status, app_id, session['user_id'])
+                (status, app_id, application['owner_id'])
             )
             conn.commit()
     return redirect(url_for('vacancies', tab=tab))
@@ -20807,9 +20839,10 @@ def vacancy_application_note(app_id):
     note = request.form.get('internal_note', '').strip()
     tab = request.form.get('tab', '')
     with get_db() as conn:
+        application = _job_accessible_application(conn, app_id)
         conn.execute(
             'UPDATE job_applications SET internal_note=? WHERE id=? AND owner_id=?',
-            (note, app_id, session['user_id'])
+            (note, app_id, application['owner_id'])
         )
         conn.commit()
     flash('Заметка сохранена', 'success')
@@ -20822,7 +20855,8 @@ def vacancy_application_note(app_id):
 def vacancy_application_delete(app_id):
     tab = request.form.get('tab', '')
     with get_db() as conn:
-        conn.execute('DELETE FROM job_applications WHERE id=? AND owner_id=?', (app_id, session['user_id']))
+        application = _job_accessible_application(conn, app_id)
+        conn.execute('DELETE FROM job_applications WHERE id=? AND owner_id=?', (app_id, application['owner_id']))
         conn.commit()
     flash('Заявка удалена', 'success')
     return redirect(url_for('vacancies', tab=tab))
@@ -20837,7 +20871,7 @@ def _vacancy_settings_redirect(section=None):
 
 @app.route('/vacancies/settings/position/add', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_position_add():
     owner_id = session['user_id']
     name = request.form.get('name', '').strip()
@@ -20864,7 +20898,7 @@ def vacancy_position_add():
 
 @app.route('/vacancies/settings/position/<int:pos_id>/edit', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_position_edit(pos_id):
     owner_id = session['user_id']
     name = request.form.get('name', '').strip()
@@ -20904,7 +20938,7 @@ def _job_card_image_response(row):
 
 @app.route('/vacancies/settings/position/<int:pos_id>/image')
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_position_image(pos_id):
     with get_db() as conn:
         row = conn.execute(
@@ -20917,7 +20951,7 @@ def vacancy_position_image(pos_id):
 
 @app.route('/vacancies/settings/position/<int:pos_id>/card', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_position_card(pos_id):
     owner_id = session['user_id']
     with get_db() as conn:
@@ -20988,7 +21022,7 @@ def vacancy_public_image(token, pos_id):
 
 @app.route('/vacancies/settings/position/<int:pos_id>/delete', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_position_delete(pos_id):
     owner_id = session['user_id']
     with get_db() as conn:
@@ -21010,7 +21044,7 @@ def vacancy_position_delete(pos_id):
 
 @app.route('/vacancies/settings/field/add', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_field_add():
     owner_id = session['user_id']
     label = request.form.get('label', '').strip()
@@ -21047,7 +21081,7 @@ def vacancy_field_add():
 
 @app.route('/vacancies/settings/field/<int:field_id>/edit', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_field_edit(field_id):
     owner_id = session['user_id']
     label = request.form.get('label', '').strip()
@@ -21076,7 +21110,7 @@ def vacancy_field_edit(field_id):
 
 @app.route('/vacancies/settings/field/<int:field_id>/delete', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_field_delete(field_id):
     owner_id = session['user_id']
     with get_db() as conn:
@@ -21096,7 +21130,7 @@ def vacancy_field_delete(field_id):
 
 @app.route('/vacancies/settings/token/regenerate', methods=['POST'])
 @login_required
-@menu_permission_required('vacancies')
+@owner_required
 def vacancy_token_regenerate():
     owner_id = session['user_id']
     with get_db() as conn:
