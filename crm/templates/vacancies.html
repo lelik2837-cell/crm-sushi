@@ -138,9 +138,17 @@
             <tr>
                 <td>{{ item.row.created_at|datetime_fmt if item.row.created_at else '' }}</td>
                 <td>{{ item.row.full_name or '—' }}</td>
-                <td>{{ item.row.phone|phone_fmt }}</td>
-                <td><span class="badge bg-{{ status_labels[item.row.status][1] }}">{{ status_labels[item.row.status][0] }}</span></td>
+                <td class="vacancy-phone-cell" data-phone-cell="{{ item.row.id }}">
+                    <button type="button" class="btn btn-sm btn-outline-secondary" data-reveal-phone="{{ item.row.id }}" data-url="{{ url_for('vacancy_application_phone', app_id=item.row.id) }}">Посмотреть телефон</button>
+                    <span data-phone-number hidden></span>
+                    <div class="mt-2"><button type="button" class="btn btn-sm btn-link p-0" data-phone-history="{{ item.row.id }}" data-url="{{ url_for('vacancy_application_phone_views', app_id=item.row.id) }}" aria-expanded="false" aria-controls="phone-views-{{ item.row.id }}">Кто посмотрел</button></div>
+                    <div class="small text-danger mt-1" data-phone-error role="status"></div>
+                </td>
+                <td><span data-application-status="{{ item.row.id }}" class="badge bg-{{ status_labels[item.row.status][1] }}">{{ status_labels[item.row.status][0] }}</span></td>
                 <td><button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#app-{{ item.row.id }}" aria-expanded="false" aria-controls="app-{{ item.row.id }}">Отклик <i class="bi bi-chevron-down ms-1"></i></button></td>
+            </tr>
+            <tr id="phone-views-{{ item.row.id }}" hidden>
+                <td colspan="5" class="bg-light"><div class="vacancy-phone-history"><strong class="small">Кто посмотрел телефон</strong><div data-phone-view-list class="small mt-2" aria-live="polite"></div></div></td>
             </tr>
             <tr class="collapse" id="app-{{ item.row.id }}">
                 <td colspan="5" class="bg-light">
@@ -162,7 +170,7 @@
                             <form method="POST" action="{{ url_for('vacancy_application_status', app_id=item.row.id) }}" class="d-flex gap-2 mb-2">
 <input type="hidden" name="section" value="{{ settings_section }}">
                                 <input type="hidden" name="tab" value="{{ active_tab }}">
-                                <select aria-label="Статус отклика" name="status" class="form-select form-select-sm" onchange="this.form.requestSubmit()">
+                                <select data-application-status-select="{{ item.row.id }}" aria-label="Статус отклика" name="status" class="form-select form-select-sm" onchange="this.form.requestSubmit()">
                                     {% for code, (label, _color) in status_labels.items() %}
                                     <option value="{{ code }}" {% if item.row.status == code %}selected{% endif %}>{{ label }}</option>
                                     {% endfor %}

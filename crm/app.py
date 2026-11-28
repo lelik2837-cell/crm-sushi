@@ -2954,10 +2954,19 @@ def init_db():
                 position_id INTEGER NOT NULL REFERENCES job_positions(id),
                 full_name TEXT,
                 phone TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','in_progress','invited','rejected','hired')),
+                status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','viewed','in_progress','invited','rejected','hired')),
                 internal_note TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS job_phone_views (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                application_id INTEGER NOT NULL REFERENCES job_applications(id) ON DELETE CASCADE,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                user_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                viewed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_job_phone_views_application ON job_phone_views(application_id, id);
             CREATE TABLE IF NOT EXISTS job_application_values (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 application_id INTEGER NOT NULL REFERENCES job_applications(id) ON DELETE CASCADE,
@@ -2993,6 +3002,46 @@ def init_db():
             conn.execute("ALTER TABLE job_applications ADD COLUMN consent_at TIMESTAMP")
 
         conn.commit()
+        _migrate_job_viewed_status(conn)
+
+
+def _migrate_job_viewed_status(conn):
+    """Extend SQLite's status CHECK without deleting answers or view history."""
+    schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='job_applications'").fetchone()[0]
+    if "'viewed'" in schema:
+        return
+    conn.commit()
+    conn.execute('PRAGMA foreign_keys = OFF')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        # Recheck after acquiring the lock in case another worker migrated first.
+        schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='job_applications'").fetchone()[0]
+        if "'viewed'" not in schema:
+            sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='job_applications'").fetchone()
+            conn.execute("""CREATE TABLE job_applications_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL REFERENCES users(id),
+                position_id INTEGER NOT NULL REFERENCES job_positions(id),
+                full_name TEXT,
+                phone TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','viewed','in_progress','invited','rejected','hired')),
+                internal_note TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                consent_at TIMESTAMP
+            )""")
+            columns = 'id,owner_id,position_id,full_name,phone,status,internal_note,created_at,consent_at'
+            conn.execute(f'INSERT INTO job_applications_new({columns}) SELECT {columns} FROM job_applications')
+            conn.execute('DROP TABLE job_applications')
+            conn.execute('ALTER TABLE job_applications_new RENAME TO job_applications')
+            if sequence:
+                conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='job_applications'", (sequence[0],))
+            conn.execute('CREATE INDEX idx_job_applications_owner ON job_applications(owner_id, position_id)')
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute('PRAGMA foreign_keys = ON')
 
 
 # ─── Вакансии/отклики — дефолтный набор позиций и вопросов ──────────────────
@@ -20729,20 +20778,21 @@ def _job_visible_positions(conn):
             for p in rows if permissions[p['id']][role]['can_view']]
 
 
-def _job_accessible_application(conn, app_id):
+def _job_accessible_application(conn, app_id, require_edit=True):
     application = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
     position = next((p for p in _job_visible_positions(conn) if application
                      and p['id'] == application['position_id']
                      and p['owner_id'] == application['owner_id']), None)
     if position is None:
         abort(404)
-    if not position['can_edit']:
+    if require_edit and not position['can_edit']:
         abort(403)
     return application
 
 
 JOB_STATUS_LABELS = {
     'new':         ('Новая',      'primary'),
+    'viewed':      ('Просмотрен', 'info'),
     'in_progress': ('В работе',   'warning'),
     'invited':     ('Приглашён',  'info'),
     'rejected':    ('Отказ',      'danger'),
@@ -20876,6 +20926,53 @@ def vacancy_public_page_settings():
         conn.commit()
     flash('Текст главной страницы сохранён', 'success')
     return _vacancy_settings_redirect('publish')
+
+
+def _job_phone_view_history(conn, app_id):
+    rows = conn.execute(
+        'SELECT user_name, role, viewed_at FROM job_phone_views WHERE application_id=? ORDER BY id DESC',
+        (app_id,)
+    ).fetchall()
+    labels = {'owner': 'Владелец', **LOGIN_ROLE_LABELS}
+    return [{'user_name': r['user_name'], 'role': labels.get(r['role'], r['role']),
+             'viewed_at': datetime_fmt(r['viewed_at'])} for r in rows]
+
+
+@app.route('/vacancies/application/<int:app_id>/phone', methods=['POST'])
+@login_required
+@menu_permission_required('vacancies')
+def vacancy_application_phone(app_id):
+    with get_db() as conn:
+        application = _job_accessible_application(conn, app_id, require_edit=False)
+        user = conn.execute('SELECT full_name, username FROM users WHERE id=?', (session['user_id'],)).fetchone()
+        if user is None:
+            abort(403)
+        conn.execute(
+            'INSERT INTO job_phone_views(application_id,user_id,user_name,role) VALUES(?,?,?,?)',
+            (app_id, session['user_id'], user['full_name'] or user['username'], session['role'])
+        )
+        # A reveal must not reset a decision already made by another recruiter.
+        conn.execute("UPDATE job_applications SET status='viewed' WHERE id=? AND status='new'", (app_id,))
+        status = conn.execute('SELECT status FROM job_applications WHERE id=?', (app_id,)).fetchone()[0]
+        history = _job_phone_view_history(conn, app_id)
+        conn.commit()
+    label, color = JOB_STATUS_LABELS[status]
+    response = jsonify(phone=phone_fmt(application['phone']), status=status,
+                       status_label=label, status_color=color, views=history)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.route('/vacancies/application/<int:app_id>/phone-views')
+@login_required
+@menu_permission_required('vacancies')
+def vacancy_application_phone_views(app_id):
+    with get_db() as conn:
+        _job_accessible_application(conn, app_id, require_edit=False)
+        history = _job_phone_view_history(conn, app_id)
+    response = jsonify(views=history)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @app.route('/vacancies/application/<int:app_id>/status', methods=['POST'])

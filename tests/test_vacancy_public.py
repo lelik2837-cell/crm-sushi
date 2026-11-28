@@ -424,6 +424,117 @@ class VacancyPublicTests(unittest.TestCase):
         with self.module.get_db() as conn:
             self.assertIsNone(conn.execute('SELECT 1 FROM job_position_permissions WHERE position_id=?', (self.pos['id'],)).fetchone())
 
+    def seed_phone_application(self, position=None, status='new'):
+        position = position or self.pos
+        with self.module.get_db() as conn:
+            app_id = conn.execute(
+                'INSERT INTO job_applications(owner_id,position_id,full_name,phone,status) VALUES(?,?,?,?,?)',
+                (self.owner, position['id'], 'Phone Candidate', '+79998765432', status)
+            ).lastrowid
+            conn.commit()
+        return app_id
+
+    def test_phone_hidden_until_post_and_history_has_no_side_effects(self):
+        app_id = self.seed_phone_application()
+        html = self.client.get('/vacancies').get_data(as_text=True)
+        self.assertNotIn('79998765432', html)
+        self.assertNotIn('+7-999-876-5432', html)
+        self.assertIn('Посмотреть телефон', html)
+        self.assertIn('Кто посмотрел', html)
+        self.assertEqual(self.client.get(f'/vacancies/application/{app_id}/phone').status_code, 405)
+        history = self.client.get(f'/vacancies/application/{app_id}/phone-views')
+        self.assertEqual(history.json, {'views': []})
+        self.assertEqual(history.headers['Cache-Control'], 'no-store')
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM job_applications WHERE id=?', (app_id,)).fetchone()[0], 'new')
+        response = self.client.post(f'/vacancies/application/{app_id}/phone')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.json['phone'], '+7-999-876-5432')
+        self.assertEqual(response.json['status'], 'viewed')
+        self.assertEqual(response.json['status_label'], 'Просмотрен')
+        self.assertEqual(len(response.json['views']), 1)
+        self.assertEqual(response.json['views'][0]['role'], 'Владелец')
+        with self.module.get_db() as conn:
+            row = conn.execute('SELECT * FROM job_phone_views WHERE application_id=?', (app_id,)).fetchone()
+            self.assertEqual(row['user_id'], self.owner)
+            self.assertTrue(row['viewed_at'])
+        html = self.client.get('/vacancies').get_data(as_text=True)
+        self.assertNotIn('+7-999-876-5432', html)
+        self.assertIn('Просмотрен', html)
+        self.assertEqual(len(self.client.get(f'/vacancies/application/{app_id}/phone-views').json['views']), 1)
+
+    def test_phone_views_track_each_user_and_preserve_advanced_status(self):
+        app_id = self.seed_phone_application()
+        self.client.post(f'/vacancies/application/{app_id}/phone')
+        self.login_as(self.director, 'director')
+        response = self.client.post(f'/vacancies/application/{app_id}/phone')
+        self.assertEqual(len(response.json['views']), 2)
+        self.assertEqual(response.json['views'][0]['user_name'], 'Director')
+        self.assertEqual(response.json['views'][0]['role'], 'Управляющий')
+        for status in ('in_progress', 'invited', 'rejected', 'hired'):
+            with self.subTest(status=status):
+                self.client.post(f'/vacancies/application/{app_id}/status', data={'status': status})
+                self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/phone').json['status'], status)
+        self.module.init_db()
+        self.assertEqual(len(self.client.get(f'/vacancies/application/{app_id}/phone-views').json['views']), 6)
+        self.client.post(f'/vacancies/application/{app_id}/delete')
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM job_phone_views WHERE application_id=?', (app_id,)).fetchone()[0], 0)
+
+    def test_phone_view_only_access_and_hidden_vacancy_protection(self):
+        app_id = self.seed_phone_application()
+        manager = next(p for p in self.positions if p['code'] == 'manager')
+        hidden_id = self.seed_phone_application(position=manager)
+        self.save_access([(self.pos['id'], 'admin', 'view')])
+        self.login_as(self.director, 'admin')
+        self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/phone').json['status'], 'viewed')
+        self.assertEqual(self.client.get(f'/vacancies/application/{app_id}/phone-views').status_code, 200)
+        self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/status', data={'status': 'hired'}).status_code, 403)
+        for denied_id in (hidden_id, 999999):
+            self.assertEqual(self.client.post(f'/vacancies/application/{denied_id}/phone').status_code, 404)
+            self.assertEqual(self.client.get(f'/vacancies/application/{denied_id}/phone-views').status_code, 404)
+        self.login_as(self.other_owner, 'owner')
+        self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/phone').status_code, 404)
+        self.assertEqual(self.client.get(f'/vacancies/application/{app_id}/phone-views').status_code, 404)
+        with self.client.session_transaction() as session:
+            session.clear()
+        self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/phone').status_code, 302)
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM job_phone_views').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT status FROM job_applications WHERE id=?', (hidden_id,)).fetchone()[0], 'new')
+
+    def test_legacy_status_migration_preserves_answers_history_and_sequence(self):
+        app_id = self.seed_phone_application()
+        with self.module.get_db() as conn:
+            field_id = conn.execute('SELECT id FROM job_application_fields LIMIT 1').fetchone()[0]
+            conn.execute('INSERT INTO job_application_values(application_id,field_id,value) VALUES(?,?,?)', (app_id, field_id, 'Preserved answer'))
+            conn.execute('INSERT INTO job_phone_views(application_id,user_id,user_name,role) VALUES(?,?,?,?)', (app_id, self.owner, 'Historic name', 'owner'))
+            conn.execute("UPDATE job_applications SET consent_at='2026-11-28 00:00:00', internal_note='Preserved note' WHERE id=?", (app_id,))
+            schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='job_applications'").fetchone()[0]
+            conn.commit()
+            conn.execute('PRAGMA foreign_keys=OFF')
+            conn.execute('BEGIN')
+            conn.execute(schema.replace('job_applications', 'job_applications_legacy', 1).replace("'viewed',", ''))
+            conn.execute('INSERT INTO job_applications_legacy SELECT * FROM job_applications')
+            conn.execute('DROP TABLE job_applications')
+            conn.execute('ALTER TABLE job_applications_legacy RENAME TO job_applications')
+            conn.execute("UPDATE sqlite_sequence SET seq=100000 WHERE name='job_applications'")
+            conn.commit()
+            conn.execute('PRAGMA foreign_keys=ON')
+        self.module.init_db()
+        self.module.init_db()  # Migration is idempotent.
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('PRAGMA foreign_key_check(job_application_values)').fetchall(), [])
+            self.assertEqual(conn.execute('PRAGMA foreign_key_check(job_phone_views)').fetchall(), [])
+            self.assertEqual(conn.execute('SELECT value FROM job_application_values WHERE application_id=?', (app_id,)).fetchone()[0], 'Preserved answer')
+            row = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
+            self.assertEqual(row['consent_at'], '2026-11-28 00:00:00')
+            self.assertEqual(row['internal_note'], 'Preserved note')
+            self.assertEqual(conn.execute('SELECT user_name FROM job_phone_views WHERE application_id=?', (app_id,)).fetchone()[0], 'Historic name')
+        self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/phone').json['status'], 'viewed')
+        self.assertGreater(self.seed_phone_application(), 100000)
+
 
 if __name__ == '__main__':
     unittest.main()
