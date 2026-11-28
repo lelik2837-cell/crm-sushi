@@ -8,10 +8,13 @@
         {% if can_configure %}<a class="btn btn-outline-secondary" href="{{ url_for('vacancy_apply', token=token) }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right me-2"></i>Открыть форму</a>{% endif %}
     </div>
     <nav class="vacancy-tabs" aria-label="Разделы вакансий">
-        <a class="{{ 'active' if active_tab != 'settings' }}" href="{{ url_for('vacancies', tab=positions[0].tab_code if positions else 'applications') }}" {% if active_tab != 'settings' %}aria-current="page"{% endif %}><i class="bi bi-inbox"></i> Отклики</a>
+        <a class="{{ 'active' if active_tab not in ('settings', 'access') }}" href="{{ url_for('vacancies', tab=positions[0].tab_code if positions else 'applications') }}" {% if active_tab not in ('settings', 'access') %}aria-current="page"{% endif %}><i class="bi bi-inbox"></i> Отклики</a>
         {% if can_configure %}<a class="{{ 'active' if active_tab == 'settings' }}" href="{{ url_for('vacancies', tab='settings') }}" {% if active_tab == 'settings' %}aria-current="page"{% endif %}><i class="bi bi-sliders"></i> Настройка формы</a>{% endif %}
+        {% if can_configure %}<a class="{{ 'active' if active_tab == 'access' }}" href="{{ url_for('vacancies', tab='access') }}" {% if active_tab == 'access' %}aria-current="page"{% endif %}><i class="bi bi-shield-lock"></i> Настройка доступа</a>{% endif %}
     </nav>
-{% if active_tab == 'settings' %}
+{% if active_tab == 'access' %}
+    {% include 'vacancy_access.html' %}
+{% elif active_tab == 'settings' %}
     <div class="vacancy-layout">
         <aside class="vacancy-sidebar">
             <form method="GET" class="vacancy-mobile-nav">
@@ -120,7 +123,7 @@
         <div class="modal-footer"><button type="button" class="btn btn-light" data-bs-dismiss="modal">Отмена</button><button class="btn btn-primary">Добавить вакансию</button></div>
     </form></div></div></div>
 {% else %}
-    <div class="vacancy-app-toolbar"><form method="GET"><label class="form-label small fw-semibold" for="application-position">Вакансия</label><div class="d-flex gap-2"><select class="form-select" id="application-position" name="tab" onchange="this.form.requestSubmit()">{% for p in positions %}<option value="{{ p.tab_code }}" {% if active_tab == p.tab_code %}selected{% endif %}>{{ p.name }}{{ ' · скрыта из формы' if not p.is_active }}</option>{% endfor %}</select><noscript><button class="btn btn-primary">Показать</button></noscript></div></form><div><h4 class="mb-1">{{ current_position.name if current_position else 'Отклики' }} <span class="vacancy-count">{{ applications|length }}</span></h4><p class="text-muted small mb-0">Откройте отклик, чтобы посмотреть ответы и изменить статус.</p></div>{% if current_position and can_configure %}<a class="btn btn-outline-secondary ms-lg-auto" href="{{ url_for('vacancies', tab='settings', section='position-' ~ current_position.id) }}">Настроить вопросы</a>{% endif %}</div>
+    <div class="vacancy-app-toolbar"><form method="GET"><label class="form-label small fw-semibold" for="application-position">Вакансия</label><div class="d-flex gap-2"><select class="form-select" id="application-position" name="tab" onchange="this.form.requestSubmit()">{% for p in positions %}<option value="{{ p.tab_code }}" {% if active_tab == p.tab_code %}selected{% endif %}>{{ p.name }}{{ ' · скрыта из формы' if not p.is_active }}</option>{% endfor %}</select><noscript><button class="btn btn-primary">Показать</button></noscript></div></form><div><h4 class="mb-1">{{ current_position.name if current_position else 'Отклики' }} <span class="vacancy-count">{{ applications|length }}</span></h4><p class="text-muted small mb-0">Откройте отклик, чтобы посмотреть ответы{% if current_position and current_position.can_edit %} и изменить статус{% endif %}.</p></div>{% if current_position and can_configure %}<a class="btn btn-outline-secondary ms-lg-auto" href="{{ url_for('vacancies', tab='settings', section='position-' ~ current_position.id) }}">Настроить вопросы</a>{% endif %}</div>
 {% if not current_position %}
 <div class="alert alert-info">{% if can_configure %}Вакансий пока нет. Добавьте вакансию в разделе «Настройка формы».{% else %}Нет доступных вакансий.{% endif %}</div>
 {% else %}
@@ -155,6 +158,7 @@
                             {% endif %}
                         </div>
                         <div class="col-md-6">
+                            {% if current_position.can_edit %}
                             <form method="POST" action="{{ url_for('vacancy_application_status', app_id=item.row.id) }}" class="d-flex gap-2 mb-2">
 <input type="hidden" name="section" value="{{ settings_section }}">
                                 <input type="hidden" name="tab" value="{{ active_tab }}">
@@ -176,6 +180,11 @@
                                 <input type="hidden" name="tab" value="{{ active_tab }}">
                                 <button class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i> Удалить заявку</button>
                             </form>
+                            {% else %}
+                            <div class="small text-muted mb-2"><i class="bi bi-eye me-1"></i>Только просмотр</div>
+                            <div class="small fw-semibold mb-1">Заметка</div>
+                            <div class="small" style="white-space:pre-wrap">{{ item.row.internal_note or 'Заметок пока нет' }}</div>
+                            {% endif %}
                         </div>
                     </div>
                 </td>

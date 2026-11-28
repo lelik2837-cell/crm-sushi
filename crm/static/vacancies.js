@@ -51,6 +51,15 @@
     page.querySelectorAll('.modal').forEach(modal => {
         modal.addEventListener('shown.bs.modal', () => modal.querySelector('input:not([type="hidden"])')?.focus());
     });
+    page.querySelectorAll('[data-access-view]').forEach(view => {
+        const edit = document.getElementById('edit_' + view.dataset.accessView);
+        view.addEventListener('change', () => {
+            if (!view.checked) edit.checked = false;
+        });
+        edit.addEventListener('change', () => {
+            if (edit.checked) view.checked = true;
+        });
+    });
     page.querySelectorAll('[data-copy]').forEach(button => {
         button.addEventListener('click', async () => {
             const input = document.getElementById(button.dataset.copy);

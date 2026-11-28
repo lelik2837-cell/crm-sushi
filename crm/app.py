@@ -2929,6 +2929,13 @@ def init_db():
                 is_active INTEGER DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS job_position_permissions (
+                position_id INTEGER NOT NULL REFERENCES job_positions(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('admin','director','callcenter')),
+                can_view INTEGER NOT NULL DEFAULT 0 CHECK(can_view IN (0,1)),
+                can_edit INTEGER NOT NULL DEFAULT 0 CHECK(can_edit IN (0,1) AND can_edit <= can_view),
+                PRIMARY KEY (position_id, role)
+            );
             CREATE TABLE IF NOT EXISTS job_application_fields (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 owner_id INTEGER NOT NULL REFERENCES users(id),
@@ -3133,7 +3140,14 @@ def item_visible(item_code):
     if item_code == 'senler':
         return role == 'owner'
     if item_code == 'vacancies':
-        return role in ('owner', 'director')
+        if role == 'owner':
+            return True
+        if role not in ROLE_CONFIGURABLE:
+            return False
+        if not hasattr(g, '_vacancies_visible'):
+            with get_db() as conn:
+                g._vacancies_visible = bool(_job_visible_positions(conn))
+        return g._vacancies_visible
     if role == 'owner':
         return True
     if role not in ROLE_CONFIGURABLE:
@@ -20673,36 +20687,57 @@ senler_service = register_senler(app, get_db, DATABASE, item_visible)
 
 
 # ─── Вакансии/отклики ────────────────────────────────────────────────────────
-# Владельцы работают со своими вакансиями; управляющие видят отклики общей CRM,
-# кроме вакансии управляющего. Конструктор формы доступен только владельцу.
+# Владельцы настраивают доступ ролей к своим вакансиям и откликам.
+# Отсутствующая запись сохраняет прежние права до первого сохранения настроек.
+
+
+def _job_position_permissions(conn, positions):
+    saved = {(r['position_id'], r['role']): dict(r) for r in conn.execute(
+        'SELECT * FROM job_position_permissions'
+    ).fetchall()}
+    permissions = {}
+    for position in positions:
+        manager = (position['code'].strip().casefold() == 'manager'
+                   or position['name'].strip().casefold() == 'управляющий')
+        permissions[position['id']] = {}
+        for role in ROLE_CONFIGURABLE:
+            default = role == 'director' and not manager
+            permissions[position['id']][role] = saved.get(
+                (position['id'], role), {'can_view': default, 'can_edit': default}
+            )
+    return permissions
 
 
 def _job_visible_positions(conn):
-    if session.get('role') == 'owner':
+    role = session.get('role')
+    if role == 'owner':
         rows = conn.execute(
             'SELECT * FROM job_positions WHERE owner_id=? ORDER BY sort_order, name',
             (session['user_id'],)
         ).fetchall()
-    elif session.get('role') == 'director':
-        rows = conn.execute(
-            "SELECT p.* FROM job_positions p JOIN users u ON u.id=p.owner_id "
-            "WHERE u.role='owner' ORDER BY p.sort_order, p.name, p.id"
-        ).fetchall()
-        rows = [p for p in rows if p['code'].strip().casefold() != 'manager'
-                and p['name'].strip().casefold() != 'управляющий']
-    else:
-        rows = []
+        return [dict(p, tab_code=p['code'], can_edit=True) for p in rows]
+    if role not in ROLE_CONFIGURABLE:
+        return []
+    rows = conn.execute(
+        "SELECT p.* FROM job_positions p JOIN users u ON u.id=p.owner_id "
+        "WHERE u.role='owner' ORDER BY p.sort_order, p.name, p.id"
+    ).fetchall()
+    permissions = _job_position_permissions(conn, rows)
     # ID различает одинаковые коды вакансий у разных владельцев.
-    return [dict(p, tab_code=(p['code'] if session.get('role') == 'owner'
-                             else f"position-{p['id']}")) for p in rows]
+    return [dict(p, tab_code=f"position-{p['id']}",
+                 can_edit=bool(permissions[p['id']][role]['can_edit']))
+            for p in rows if permissions[p['id']][role]['can_view']]
 
 
 def _job_accessible_application(conn, app_id):
     application = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
-    positions = _job_visible_positions(conn)
-    if not application or not any(p['id'] == application['position_id']
-                                  and p['owner_id'] == application['owner_id'] for p in positions):
+    position = next((p for p in _job_visible_positions(conn) if application
+                     and p['id'] == application['position_id']
+                     and p['owner_id'] == application['owner_id']), None)
+    if position is None:
         abort(404)
+    if not position['can_edit']:
+        abort(403)
     return application
 
 
@@ -20721,14 +20756,14 @@ JOB_STATUS_LABELS = {
 def vacancies():
     owner_id = session['user_id']
     can_configure = session.get('role') == 'owner'
-    if request.args.get('tab') == 'settings' and not can_configure:
+    if request.args.get('tab') in ('settings', 'access') and not can_configure:
         abort(403)
     with get_db() as conn:
         if can_configure:
             _ensure_job_defaults(conn, owner_id)
         positions = _job_visible_positions(conn)
 
-        tab_codes = [p['tab_code'] for p in positions] + (['settings'] if can_configure else []) + ['applications']
+        tab_codes = [p['tab_code'] for p in positions] + (['settings', 'access'] if can_configure else []) + ['applications']
         active_tab = request.args.get('tab') or tab_codes[0]
         if active_tab not in tab_codes:
             active_tab = tab_codes[0]
@@ -20769,6 +20804,7 @@ def vacancies():
             ).fetchall():
                 (fields_by_position.setdefault(f['position_id'], []) if f['position_id'] else common_fields).append(f)
 
+        access_permissions = _job_position_permissions(conn, positions) if active_tab == 'access' else {}
         all_positions = positions
         position_cards = {r['position_id']: dict(r) for r in conn.execute(
             'SELECT c.position_id, c.description, c.image_digest FROM job_position_cards c '
@@ -20785,7 +20821,7 @@ def vacancies():
         vacancy_settings = _job_vacancy_settings(conn, owner_id)
 
     return render_template(
-        'vacancies.html', positions=positions, all_positions=all_positions, active_tab=active_tab,
+        'vacancies.html', access_permissions=access_permissions, access_roles=LOGIN_ROLE_LABELS, positions=positions, all_positions=all_positions, active_tab=active_tab,
         current_position=current_position, applications=applications,
         common_fields=common_fields, fields_by_position=fields_by_position,
         settings_section=settings_section, settings_position=settings_position,
@@ -20793,6 +20829,33 @@ def vacancies():
         branches=branches, vacancy_settings=vacancy_settings,
         token=token, can_configure=can_configure, base_url=request.host_url.rstrip('/'), status_labels=JOB_STATUS_LABELS,
     )
+
+
+@app.route('/vacancies/settings/access', methods=['POST'])
+@login_required
+@owner_required
+def vacancy_access_save():
+    with get_db() as conn:
+        own_ids = {str(r['id']) for r in conn.execute(
+            'SELECT id FROM job_positions WHERE owner_id=?', (session['user_id'],)
+        ).fetchall()}
+        # Only update rows actually shown in the submitted form. A vacancy added
+        # in another tab while this form was open must keep its existing rights.
+        submitted_ids = set(request.form.getlist('position_ids'))
+        if not submitted_ids.issubset(own_ids):
+            abort(400)
+        for position_id in submitted_ids:
+            for role in ROLE_CONFIGURABLE:
+                can_edit = request.form.get(f'edit_{position_id}_{role}') == '1'
+                can_view = can_edit or request.form.get(f'view_{position_id}_{role}') == '1'
+                conn.execute(
+                    'INSERT INTO job_position_permissions(position_id,role,can_view,can_edit) VALUES(?,?,?,?) '
+                    'ON CONFLICT(position_id,role) DO UPDATE SET can_view=excluded.can_view,can_edit=excluded.can_edit',
+                    (position_id, role, int(can_view), int(can_edit))
+                )
+        conn.commit()
+    flash('Доступ к вакансиям сохранён', 'success')
+    return redirect(url_for('vacancies', tab='access'))
 
 
 @app.route('/vacancies/settings/public-page', methods=['POST'])

@@ -309,9 +309,120 @@ class VacancyPublicTests(unittest.TestCase):
             conn.commit()
         self.login_as(self.director, 'director')
         page = self.client.get('/vacancies')
+        self.assertEqual(page.status_code, 302)
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM job_positions WHERE owner_id=?', (self.director,)).fetchone()[0], 0)
+
+    def save_access(self, grants):
+        data = {'position_ids': [str(p['id']) for p in self.positions]}
+        for position_id, role, mode in grants:
+            data[f'{mode}_{position_id}_{role}'] = '1'
+        return self.client.post('/vacancies/settings/access', data=data)
+
+    def test_owner_access_tab_and_persistent_grants(self):
+        html = self.client.get('/vacancies?tab=access').get_data(as_text=True)
+        self.assertIn('Доступ к вакансиям по ролям', html)
+        for role in self.module.ROLE_CONFIGURABLE:
+            self.assertIn(f'name="view_{self.pos["id"]}_{role}"', html)
+            self.assertIn(f'name="edit_{self.pos["id"]}_{role}"', html)
+        manager = next(p for p in self.positions if p['code'] == 'manager')
+        response = self.save_access([(manager['id'], 'director', 'edit'), (self.pos['id'], 'admin', 'view')])
+        self.assertEqual(response.location, '/vacancies?tab=access')
+        self.module.init_db()  # Saved grants and explicit denials survive restart.
+        with self.module.get_db() as conn:
+            perms = self.module._job_position_permissions(conn, self.positions)
+            self.assertEqual(perms[manager['id']]['director']['can_view'], 1)
+            self.assertEqual(perms[manager['id']]['director']['can_edit'], 1)
+            self.assertEqual(perms[self.pos['id']]['director']['can_view'], 0)
+            self.assertEqual(perms[self.pos['id']]['admin']['can_view'], 1)
+            self.assertEqual(perms[self.pos['id']]['admin']['can_edit'], 0)
+        self.login_as(self.director, 'director')
+        page = self.client.get('/vacancies')
         self.assertEqual(page.status_code, 200)
-        self.assertIn('Нет доступных вакансий.', page.get_data(as_text=True))
-        self.assertNotIn('Настройка формы', page.get_data(as_text=True))
+        self.assertIn(f'value="position-{manager["id"]}"', page.get_data(as_text=True))
+        self.assertNotIn(f'value="position-{self.pos["id"]}"', page.get_data(as_text=True))
+        self.assertEqual(self.client.get('/vacancies?tab=access').status_code, 403)
+
+    def test_view_only_and_revoked_access_enforced_for_each_role(self):
+        with self.module.get_db() as conn:
+            app_id = conn.execute(
+                "INSERT INTO job_applications(owner_id,position_id,full_name,phone,internal_note) VALUES(?,?,'Visible Candidate','+79990000000','Existing note')",
+                (self.owner, self.pos['id'])
+            ).lastrowid
+            conn.commit()
+        for role in self.module.ROLE_CONFIGURABLE:
+            with self.subTest(role=role):
+                self.login_as(self.owner, 'owner')
+                self.save_access([(self.pos['id'], role, 'view')])
+                self.login_as(self.director, role)
+                html = self.client.get('/vacancies').get_data(as_text=True)
+                self.assertIn('Visible Candidate', html)
+                self.assertIn('Existing note', html)
+                self.assertIn('Только просмотр', html)
+                self.assertNotIn(f'action="/vacancies/application/{app_id}/', html)
+                self.assertNotIn('Настройка доступа', html)
+                for action, data in [('status', {'status': 'hired'}), ('note', {'internal_note': 'Forbidden'}), ('delete', {})]:
+                    self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/{action}', data=data).status_code, 403)
+                self.assertEqual(self.client.post('/vacancies/settings/access', data={'position_ids': str(self.pos['id'])}).status_code, 302)
+                with self.module.get_db() as conn:
+                    row = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
+                    self.assertEqual(row['status'], 'new')
+                    self.assertEqual(row['internal_note'], 'Existing note')
+                self.login_as(self.owner, 'owner')
+                self.save_access([])
+                self.login_as(self.director, role)
+                self.assertEqual(self.client.get('/vacancies').status_code, 302)
+                self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/delete').status_code, 302)
+
+    def test_edit_grants_enable_all_actions_for_each_role(self):
+        manager = next(p for p in self.positions if p['code'] == 'manager')
+        for role in self.module.ROLE_CONFIGURABLE:
+            with self.subTest(role=role):
+                self.login_as(self.owner, 'owner')
+                self.save_access([(manager['id'], role, 'edit')])
+                with self.module.get_db() as conn:
+                    app_id = conn.execute(
+                        "INSERT INTO job_applications(owner_id,position_id,phone) VALUES(?,?,'+79990000000')",
+                        (self.owner, manager['id'])
+                    ).lastrowid
+                    conn.commit()
+                self.login_as(self.director, role)
+                html = self.client.get('/vacancies').get_data(as_text=True)
+                self.assertIn(f'action="/vacancies/application/{app_id}/note"', html)
+                tab = f'position-{manager["id"]}'
+                for action, data in [('status', {'status': 'hired'}), ('note', {'internal_note': 'Allowed'})]:
+                    result = self.client.post(f'/vacancies/application/{app_id}/{action}', data={**data, 'tab': tab})
+                    self.assertEqual(result.status_code, 302)
+                    self.assertIn('tab='+tab, result.location)
+                with self.module.get_db() as conn:
+                    row = conn.execute('SELECT * FROM job_applications WHERE id=?', (app_id,)).fetchone()
+                    self.assertEqual(row['status'], 'hired')
+                    self.assertEqual(row['internal_note'], 'Allowed')
+                self.assertEqual(self.client.post(f'/vacancies/application/{app_id}/delete').status_code, 302)
+                with self.module.get_db() as conn:
+                    self.assertIsNone(conn.execute('SELECT 1 FROM job_applications WHERE id=?', (app_id,)).fetchone())
+
+    def test_access_save_owner_isolation_and_concurrent_new_position(self):
+        with self.module.get_db() as conn:
+            self.module._ensure_job_defaults(conn, self.other_owner)
+            foreign = conn.execute('SELECT id FROM job_positions WHERE owner_id=? LIMIT 1', (self.other_owner,)).fetchone()[0]
+            new_id = conn.execute("INSERT INTO job_positions(owner_id,code,name) VALUES(?,'new','Новая')", (self.owner,)).lastrowid
+            conn.commit()
+        # Tampering cannot change either owner's grants, even in a mixed request.
+        result = self.client.post('/vacancies/settings/access', data={'position_ids': [str(self.pos['id']), str(foreign)]})
+        self.assertEqual(result.status_code, 400)
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM job_position_permissions').fetchone()[0], 0)
+        self.save_access([])
+        with self.module.get_db() as conn:
+            rows = conn.execute('SELECT * FROM job_positions WHERE id IN (?,?)', (foreign, new_id)).fetchall()
+            perms = self.module._job_position_permissions(conn, rows)
+            self.assertTrue(perms[foreign]['director']['can_view'])
+            self.assertTrue(perms[new_id]['director']['can_view'])
+            self.assertIsNone(conn.execute('SELECT 1 FROM job_position_permissions WHERE position_id=?', (new_id,)).fetchone())
+        self.client.post(f'/vacancies/settings/position/{self.pos["id"]}/delete')
+        with self.module.get_db() as conn:
+            self.assertIsNone(conn.execute('SELECT 1 FROM job_position_permissions WHERE position_id=?', (self.pos['id'],)).fetchone())
 
 
 if __name__ == '__main__':

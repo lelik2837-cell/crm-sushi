@@ -1,0 +1,30 @@
+<section class="vacancy-panel" aria-labelledby="access-title">
+    <h4 id="access-title">Доступ к вакансиям по ролям</h4>
+    <p class="text-muted">«Просмотр» открывает вакансию, отклики и заметки. «Редактирование» разрешает менять статусы, сохранять заметки и удалять отклики; просмотр включается автоматически.</p>
+    <p class="text-muted">Настройки формы и доступа доступны только владельцу. Если у роли нет ни одной доступной вакансии, раздел «Вакансии» скрыт из её меню.</p>
+    <form method="POST" action="{{ url_for('vacancy_access_save') }}">
+        {% for p in positions %}<input type="hidden" name="position_ids" value="{{ p.id }}">{% endfor %}
+        <div class="table-responsive" tabindex="0" role="region" aria-label="Права ролей по вакансиям">
+            <table class="table align-middle vacancy-access-table">
+                <thead>
+                    <tr><th rowspan="2" scope="col">Вакансия</th>{% for role, label in access_roles.items() %}<th colspan="2" scope="colgroup" class="text-center">{{ label }}</th>{% endfor %}</tr>
+                    <tr>{% for role, label in access_roles.items() %}<th scope="col" class="text-center">Просмотр</th><th scope="col" class="text-center">Редактирование</th>{% endfor %}</tr>
+                </thead>
+                <tbody>
+                    {% for p in positions %}
+                    <tr>
+                        <th scope="row">{{ p.name }}{% if not p.is_active %}<small class="d-block text-muted fw-normal">Скрыта из публичной формы</small>{% endif %}</th>
+                        {% for role, label in access_roles.items() %}
+                        {% set permission = access_permissions[p.id][role] %}
+                        <td class="text-center"><input type="checkbox" class="form-check-input" name="view_{{ p.id }}_{{ role }}" id="view_{{ p.id }}_{{ role }}" value="1" data-access-view="{{ p.id }}_{{ role }}" aria-label="{{ label }}: просмотр — {{ p.name }}" {% if permission.can_view %}checked{% endif %}></td>
+                        <td class="text-center"><input type="checkbox" class="form-check-input" name="edit_{{ p.id }}_{{ role }}" id="edit_{{ p.id }}_{{ role }}" value="1" data-access-edit="{{ p.id }}_{{ role }}" aria-label="{{ label }}: редактирование — {{ p.name }}" {% if permission.can_edit %}checked{% endif %}></td>
+                        {% endfor %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <button class="btn btn-primary mt-3" type="submit">Сохранить доступ</button>
+        <p class="vacancy-save-hint">Изменения действуют после сохранения. Новые вакансии по умолчанию доступны управляющему, кроме вакансии «Управляющий»; для остальных ролей доступ выключен.</p>
+    </form>
+</section>
