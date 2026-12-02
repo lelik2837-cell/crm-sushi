@@ -1,0 +1,93 @@
+{% extends 'base.html' %}
+{% block title %}Настройка листа смены{% endblock %}
+{% block content %}
+<div class="container-fluid py-4" style="max-width:1100px">
+    <h4 class="mb-2"><i class="bi bi-layout-text-window me-2"></i>Настройка листа смены</h4>
+    <p class="text-muted">Кнопки отображаются в листе смены выбранных подразделений над разменом и промокодом листовки. Ссылки открываются в новой вкладке.</p>
+    <div class="card mb-4" id="button-editor">
+        <div class="card-header fw-semibold">{{ 'Редактировать кнопку' if form.id else 'Добавить кнопку' }}</div>
+        <div class="card-body">
+            {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+            <form method="POST" action="{{ url_for('shift_sheet_settings') }}">
+                <input type="hidden" name="button_id" value="{{ form.id }}">
+                <div class="row g-3 mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label" for="button-title">Название кнопки</label>
+                        <input class="form-control" id="button-title" name="title" value="{{ form.title }}" maxlength="80" placeholder="Например, Инструкция" required>
+                    </div>
+                    <div class="col-md-8">
+                        <label class="form-label" for="button-url">Ссылка</label>
+                        <input class="form-control" id="button-url" name="url" type="url" value="{{ form.url }}" maxlength="2048" placeholder="https://example.com" required>
+                    </div>
+                </div>
+                <fieldset class="mb-3">
+                    <legend class="fs-6 mb-2">Подразделения</legend>
+                    <div class="form-text mb-2">Выберите хотя бы одно подразделение, в котором будет видна кнопка.</div>
+                    <div class="d-flex flex-wrap gap-2 mb-2">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" data-select-branches="all">Выбрать все действующие</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" data-select-branches="none">Снять выбор</button>
+                    </div>
+                    <div class="row g-2">
+                        {% for branch in branches %}
+                        <div class="col-sm-6 col-lg-4">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="branch_ids" value="{{ branch.id }}" id="button-branch-{{ branch.id }}" data-active="{{ branch.is_active }}" {% if branch.id|string in selected %}checked{% endif %}>
+                                <label class="form-check-label" for="button-branch-{{ branch.id }}">{{ branch.name }}{% if not branch.is_active %} <span class="text-muted">(неактивно)</span>{% endif %}</label>
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+                </fieldset>
+                <button class="btn btn-primary" type="submit">{{ 'Сохранить изменения' if form.id else 'Добавить кнопку' }}</button>
+                {% if form.id %}<a href="{{ url_for('shift_sheet_settings') }}" class="btn btn-outline-secondary ms-2">Отмена</a>{% endif %}
+            </form>
+        </div>
+    </div>
+    <h5 class="mb-3">Добавленные кнопки <span class="text-muted">({{ buttons|length }})</span></h5>
+    {% for button in buttons %}
+    <div class="card mb-3">
+        <div class="card-body d-flex flex-wrap justify-content-between gap-3">
+            <div style="min-width:0; flex:1 1 240px; overflow-wrap:anywhere">
+                <div class="fw-semibold mb-1">{{ button.title }}</div>
+                <a href="{{ button.url }}" target="_blank" rel="noopener noreferrer" class="small">{{ button.url }} <i class="bi bi-box-arrow-up-right"></i></a>
+                <div class="small text-muted mt-2">Подразделения: {{ button.branch_names|join(', ') or 'Не выбраны — кнопка нигде не отображается' }}</div>
+            </div>
+            <div class="d-flex align-items-start flex-wrap gap-2">
+                <a class="btn btn-sm btn-outline-primary" href="{{ url_for('shift_sheet_settings', edit=button.id) }}#button-editor">Редактировать</a>
+                <form method="POST" action="{{ url_for('shift_sheet_button_delete', button_id=button.id) }}" data-delete-button>
+                    <button type="submit" class="btn btn-sm btn-outline-danger">Удалить</button>
+                </form>
+            </div>
+        </div>
+    </div>
+    {% else %}
+    <div class="text-muted border rounded p-4 text-center">Кнопок пока нет. Добавьте первую кнопку в форме выше.</div>
+    {% endfor %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.querySelectorAll('[data-select-branches]').forEach(button => {
+    button.addEventListener('click', () => {
+        document.querySelectorAll('input[name="branch_ids"]').forEach(cb => {
+            cb.checked = button.dataset.selectBranches === 'all' && cb.dataset.active === '1';
+        });
+    });
+});
+const scrollKey = 'shift-sheet-settings-scroll';
+try {
+    const saved = sessionStorage.getItem(scrollKey);
+    sessionStorage.removeItem(scrollKey);
+    if (saved !== null) requestAnimationFrame(() => window.scrollTo(0, Number(saved) || 0));
+} catch (e) {}
+document.querySelectorAll('form[method="POST"]').forEach(form => {
+    form.addEventListener('submit', event => {
+        if (form.hasAttribute('data-delete-button') && !confirm('Удалить кнопку из листов смены?')) {
+            event.preventDefault();
+            return;
+        }
+        try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (e) {}
+    });
+});
+</script>
+{% endblock %}

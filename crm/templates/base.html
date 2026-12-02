@@ -498,7 +498,7 @@
                 </li>
                 {% endif %}
                 {% if group_has_visible_item('settings') %}
-                {% set settings_active = request.endpoint in ('settings','branches','users','employees','history','revenue_manual','flyer_promo_settings') or (request.endpoint and request.endpoint.startswith('orders_report')) %}
+                {% set settings_active = request.endpoint in ('settings','branches','users','employees','history','revenue_manual','flyer_promo_settings','shift_sheet_settings') or (request.endpoint and request.endpoint.startswith('orders_report')) %}
                 <li class="nav-item dropdown">
                     <a class="nav-link dropdown-toggle {% if settings_active %}active{% endif %}"
                        href="#" data-bs-toggle="dropdown" aria-expanded="false">
@@ -579,6 +579,13 @@
                         <li>
                             <a class="dropdown-item {% if request.endpoint=='settings' and request.args.get('tab')=='bonuses' %}active{% endif %}" href="{{ url_for('settings') }}?tab=bonuses">
                                 <i class="bi bi-star me-2"></i>Премии
+                            </a>
+                        </li>
+                        {% endif %}
+                        {% if item_visible('shift_sheet_settings') %}
+                        <li>
+                            <a class="dropdown-item {% if request.endpoint=='shift_sheet_settings' %}active{% endif %}" href="{{ url_for('shift_sheet_settings') }}">
+                                <i class="bi bi-layout-text-window me-2"></i>Настройка листа смены
                             </a>
                         </li>
                         {% endif %}

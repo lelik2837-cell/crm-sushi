@@ -15,6 +15,7 @@ from html import unescape
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from functools import wraps
+from urllib.parse import urlsplit
 
 # Гарантируем что папка crm/ в пути — нужно для sber_api.py
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -182,6 +183,7 @@ MENU_ITEMS = [
     ('settings_categories',   'Категории расходов',       'settings', False),
     ('settings_bonuses',      'Премии',                   'settings', False),
     ('flyer_promo_settings',  'Листовка (промокод)',      'settings', False),
+    ('shift_sheet_settings', 'Настройка листа смены',    'settings', False),
     ('revenue_manual',        'Старая выручка',           'settings', False),
     ('gsheet_settings',       'Экспорт в Google Sheets',  'settings', False),
 ]
@@ -2003,6 +2005,20 @@ def init_db():
                 code TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(branch_id, date)
+            );
+        ''')
+
+        # Кнопки-ссылки листа смены: отображаются только в выбранных филиалах.
+        conn.executescript('''
+            CREATE TABLE IF NOT EXISTS shift_sheet_buttons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS shift_sheet_button_branches (
+                button_id INTEGER NOT NULL REFERENCES shift_sheet_buttons(id) ON DELETE CASCADE,
+                branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+                PRIMARY KEY (button_id, branch_id)
             );
         ''')
 
@@ -5835,6 +5851,11 @@ def shift_view(shift_id):
         debt_payout_total = sum(float(r['total_amount'] or 0) for r in debt_payments)
 
         return render_template('shift.html',
+            shift_sheet_buttons=conn.execute('''
+                SELECT b.* FROM shift_sheet_buttons b
+                JOIN shift_sheet_button_branches bb ON bb.button_id=b.id
+                WHERE bb.branch_id=? ORDER BY b.id
+            ''', (shift['branch_id'],)).fetchall(),
             shift=shift, revenue=revenue, expenses=expenses, plus_entries=plus_entries,
             staff=staff, employees=employees, taxi_staff=taxi_staff,
             emp_addresses=emp_addresses, emp_extra_roles=emp_extra_roles,
@@ -20096,6 +20117,85 @@ def change_schedule_apply():
         conn.commit()
     flash('Расписание применено ко всем подходящим сменам', 'success')
     return redirect(url_for('change_settings') + '#tab-schedule')
+
+
+# ─── НАСТРОЙКА ЛИСТА СМЕНЫ ──────────────────────────────────────────────────
+
+@app.route('/settings/shift-sheet', methods=['GET', 'POST'])
+@login_required
+@menu_permission_required('shift_sheet_settings')
+def shift_sheet_settings():
+    button_id = request.form.get('button_id', '') if request.method == 'POST' else request.args.get('edit', '')
+    error = None
+    status = 200
+    with get_db() as conn:
+        branches = conn.execute('SELECT id, name, is_active FROM branches ORDER BY name').fetchall()
+        button = None
+        selected = []
+        if button_id:
+            button = conn.execute('SELECT * FROM shift_sheet_buttons WHERE id=?', (button_id,)).fetchone()
+            if not button:
+                abort(404)
+            selected = [str(r['branch_id']) for r in conn.execute(
+                'SELECT branch_id FROM shift_sheet_button_branches WHERE button_id=?', (button_id,))]
+        form = dict(button) if button else {'id': '', 'title': '', 'url': ''}
+        if request.method == 'POST':
+            form.update(title=request.form.get('title', '').strip(), url=request.form.get('url', '').strip())
+            selected = list(dict.fromkeys(request.form.getlist('branch_ids')))
+            valid_branches = {str(b['id']) for b in branches}
+            try:
+                parsed = urlsplit(form['url'])
+                valid_url = (parsed.scheme in ('http', 'https') and bool(parsed.hostname)
+                             and not parsed.username and not parsed.password
+                             and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c == '\\' for c in form['url']))
+                parsed.port  # Проверяем корректность порта, если он указан.
+            except ValueError:
+                valid_url = False
+            if not form['title'] or len(form['title']) > 80:
+                error = 'Укажите название кнопки от 1 до 80 символов.'
+            elif not valid_url or len(form['url']) > 2048:
+                error = 'Укажите корректную ссылку с http:// или https:// (до 2048 символов).'
+            elif not selected or not set(selected).issubset(valid_branches):
+                error = 'Выберите хотя бы одно существующее подразделение.'
+            if error:
+                status = 400
+            else:
+                if button:
+                    conn.execute('UPDATE shift_sheet_buttons SET title=?, url=? WHERE id=?',
+                                 (form['title'], form['url'], button['id']))
+                    conn.execute('DELETE FROM shift_sheet_button_branches WHERE button_id=?', (button['id'],))
+                    saved_id = button['id']
+                else:
+                    saved_id = conn.execute('INSERT INTO shift_sheet_buttons(title,url) VALUES(?,?)',
+                                            (form['title'], form['url'])).lastrowid
+                conn.executemany('INSERT INTO shift_sheet_button_branches(button_id,branch_id) VALUES(?,?)',
+                                 [(saved_id, int(branch_id)) for branch_id in selected])
+                conn.commit()
+                flash('Кнопка сохранена', 'success')
+                return redirect(url_for('shift_sheet_settings'))
+        buttons = [dict(r) for r in conn.execute('SELECT * FROM shift_sheet_buttons ORDER BY id')]
+        names = {}
+        for row in conn.execute('''
+            SELECT bb.button_id, b.name FROM shift_sheet_button_branches bb
+            JOIN branches b ON b.id=bb.branch_id ORDER BY b.name
+        '''):
+            names.setdefault(row['button_id'], []).append(row['name'])
+        for row in buttons:
+            row['branch_names'] = names.get(row['id'], [])
+    return render_template('shift_sheet_settings.html', buttons=buttons, branches=branches,
+                           form=form, selected=selected, error=error), status
+
+
+@app.route('/settings/shift-sheet/<int:button_id>/delete', methods=['POST'])
+@login_required
+@menu_permission_required('shift_sheet_settings')
+def shift_sheet_button_delete(button_id):
+    with get_db() as conn:
+        if not conn.execute('DELETE FROM shift_sheet_buttons WHERE id=?', (button_id,)).rowcount:
+            abort(404)
+        conn.commit()
+    flash('Кнопка удалена', 'success')
+    return redirect(url_for('shift_sheet_settings'))
 
 
 # ─── ЛИСТОВКА В ЗАКАЗ (промокод) ─────────────────────────────────────────────
