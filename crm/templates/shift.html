@@ -317,8 +317,8 @@
             {% if shift_sheet_buttons %}
             <div class="shift-sheet-links" aria-label="Ссылки подразделения">
               {% for button in shift_sheet_buttons %}
-              <a class="shift-sheet-link" href="{{ button.url }}" target="_blank" rel="noopener noreferrer">
-                <i class="bi bi-box-arrow-up-right" aria-hidden="true"></i><span>{{ button.title }}</span>
+              <a class="shift-sheet-link" href="{{ url_for('shift_sheet_button_file', button_id=button.id) if button.file_name else button.url }}" target="_blank" rel="noopener noreferrer">
+                <i class="bi {{ 'bi-file-earmark' if button.file_name else 'bi-box-arrow-up-right' }}" aria-hidden="true"></i><span>{{ button.title }}</span>
               </a>
               {% endfor %}
             </div>

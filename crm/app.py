@@ -34,7 +34,7 @@ import sber_api
 # (most likely due to a circular import)" — прогреваем здесь же, заранее.
 import _strptime
 import messenger_api
-from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, g, Response, abort
+from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, g, Response, abort, send_file
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 import sqlite3
@@ -2019,6 +2019,12 @@ def init_db():
                 button_id INTEGER NOT NULL REFERENCES shift_sheet_buttons(id) ON DELETE CASCADE,
                 branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
                 PRIMARY KEY (button_id, branch_id)
+            );
+            CREATE TABLE IF NOT EXISTS shift_sheet_button_files (
+                button_id INTEGER PRIMARY KEY REFERENCES shift_sheet_buttons(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                data BLOB NOT NULL
             );
         ''')
 
@@ -5852,8 +5858,9 @@ def shift_view(shift_id):
 
         return render_template('shift.html',
             shift_sheet_buttons=conn.execute('''
-                SELECT b.* FROM shift_sheet_buttons b
+                SELECT b.*, f.filename AS file_name FROM shift_sheet_buttons b
                 JOIN shift_sheet_button_branches bb ON bb.button_id=b.id
+                LEFT JOIN shift_sheet_button_files f ON f.button_id=b.id
                 WHERE bb.branch_id=? ORDER BY b.id
             ''', (shift['branch_id'],)).fetchall(),
             shift=shift, revenue=revenue, expenses=expenses, plus_entries=plus_entries,
@@ -20121,10 +20128,32 @@ def change_schedule_apply():
 
 # ─── НАСТРОЙКА ЛИСТА СМЕНЫ ──────────────────────────────────────────────────
 
+SHIFT_SHEET_FILE_LIMIT = 10 * 1024 * 1024
+SHIFT_SHEET_FILE_TYPES = {
+    '.pdf': 'application/pdf',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.ppt': 'application/vnd.ms-powerpoint',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.txt': 'text/plain',
+    '.csv': 'text/csv',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+}
+
+
 @app.route('/settings/shift-sheet', methods=['GET', 'POST'])
 @login_required
 @menu_permission_required('shift_sheet_settings')
 def shift_sheet_settings():
+    # Проверяем до разбора multipart, оставляя запас на поля формы.
+    if request.content_length and request.content_length > SHIFT_SHEET_FILE_LIMIT + 1024 * 1024:
+        flash('Файл слишком большой. Максимальный размер — 10 МБ.', 'danger')
+        return redirect(url_for('shift_sheet_settings'))
     button_id = request.form.get('button_id', '') if request.method == 'POST' else request.args.get('edit', '')
     error = None
     status = 200
@@ -20133,16 +20162,23 @@ def shift_sheet_settings():
         button = None
         selected = []
         if button_id:
-            button = conn.execute('SELECT * FROM shift_sheet_buttons WHERE id=?', (button_id,)).fetchone()
+            button = conn.execute('''
+                SELECT b.*, f.filename AS file_name FROM shift_sheet_buttons b
+                LEFT JOIN shift_sheet_button_files f ON f.button_id=b.id WHERE b.id=?
+            ''', (button_id,)).fetchone()
             if not button:
                 abort(404)
             selected = [str(r['branch_id']) for r in conn.execute(
                 'SELECT branch_id FROM shift_sheet_button_branches WHERE button_id=?', (button_id,))]
-        form = dict(button) if button else {'id': '', 'title': '', 'url': ''}
+        form = dict(button) if button else {'id': '', 'title': '', 'url': '', 'file_name': None}
+        form['kind'] = 'file' if form['file_name'] else 'link'
         if request.method == 'POST':
-            form.update(title=request.form.get('title', '').strip(), url=request.form.get('url', '').strip())
+            form.update(title=request.form.get('title', '').strip(), url=request.form.get('url', '').strip(),
+                        kind=request.form.get('kind', 'link'))
             selected = list(dict.fromkeys(request.form.getlist('branch_ids')))
             valid_branches = {str(b['id']) for b in branches}
+            upload = request.files.get('file')
+            file_data = None
             try:
                 parsed = urlsplit(form['url'])
                 valid_url = (parsed.scheme in ('http', 'https') and bool(parsed.hostname)
@@ -20153,37 +20189,98 @@ def shift_sheet_settings():
                 valid_url = False
             if not form['title'] or len(form['title']) > 80:
                 error = 'Укажите название кнопки от 1 до 80 символов.'
-            elif not valid_url or len(form['url']) > 2048:
+            elif form['kind'] not in ('link', 'file'):
+                error = 'Выберите тип кнопки: ссылка или файл.'
+            elif form['kind'] == 'link' and (not valid_url or len(form['url']) > 2048):
                 error = 'Укажите корректную ссылку с http:// или https:// (до 2048 символов).'
             elif not selected or not set(selected).issubset(valid_branches):
                 error = 'Выберите хотя бы одно существующее подразделение.'
+            elif form['kind'] == 'file':
+                if upload and upload.filename:
+                    # Имя остаётся читаемым на русском, но не содержит пути/управляющих символов.
+                    filename = upload.filename.replace('\\', '/').rsplit('/', 1)[-1]
+                    filename = ''.join(c for c in filename if ord(c) >= 32 and ord(c) != 127).strip()
+                    extension = os.path.splitext(filename)[1].lower()
+                    if extension not in SHIFT_SHEET_FILE_TYPES or len(filename) > 200:
+                        error = 'Выберите PDF, документ Office, TXT, CSV или изображение JPG, PNG, WebP. Имя — до 200 символов.'
+                    else:
+                        file_data = upload.read(SHIFT_SHEET_FILE_LIMIT + 1)
+                        if not file_data:
+                            error = 'Файл пуст. Выберите другой файл.'
+                        elif len(file_data) > SHIFT_SHEET_FILE_LIMIT:
+                            error = 'Файл слишком большой. Максимальный размер — 10 МБ.'
+                        elif extension == '.pdf' and not file_data.startswith(b'%PDF-'):
+                            error = 'Не удалось распознать PDF. Выберите корректный PDF-файл.'
+                elif not form['file_name']:
+                    error = 'Выберите файл для кнопки.'
             if error:
                 status = 400
             else:
+                saved_url = form['url'] if form['kind'] == 'link' else ''
                 if button:
                     conn.execute('UPDATE shift_sheet_buttons SET title=?, url=? WHERE id=?',
-                                 (form['title'], form['url'], button['id']))
+                                 (form['title'], saved_url, button['id']))
                     conn.execute('DELETE FROM shift_sheet_button_branches WHERE button_id=?', (button['id'],))
                     saved_id = button['id']
                 else:
                     saved_id = conn.execute('INSERT INTO shift_sheet_buttons(title,url) VALUES(?,?)',
-                                            (form['title'], form['url'])).lastrowid
+                                            (form['title'], saved_url)).lastrowid
                 conn.executemany('INSERT INTO shift_sheet_button_branches(button_id,branch_id) VALUES(?,?)',
                                  [(saved_id, int(branch_id)) for branch_id in selected])
+                if form['kind'] == 'link':
+                    conn.execute('DELETE FROM shift_sheet_button_files WHERE button_id=?', (saved_id,))
+                elif file_data is not None:
+                    conn.execute('''
+                        INSERT INTO shift_sheet_button_files(button_id,filename,content_type,data) VALUES(?,?,?,?)
+                        ON CONFLICT(button_id) DO UPDATE SET filename=excluded.filename,
+                            content_type=excluded.content_type, data=excluded.data
+                    ''', (saved_id, filename, SHIFT_SHEET_FILE_TYPES[extension], file_data))
                 conn.commit()
                 flash('Кнопка сохранена', 'success')
                 return redirect(url_for('shift_sheet_settings'))
-        buttons = [dict(r) for r in conn.execute('SELECT * FROM shift_sheet_buttons ORDER BY id')]
+        buttons = [dict(r) for r in conn.execute('''
+            SELECT b.*, f.filename AS file_name FROM shift_sheet_buttons b
+            LEFT JOIN shift_sheet_button_files f ON f.button_id=b.id ORDER BY b.id
+        ''')]
         names = {}
+        branch_ids = {}
         for row in conn.execute('''
-            SELECT bb.button_id, b.name FROM shift_sheet_button_branches bb
+            SELECT bb.button_id, b.id, b.name FROM shift_sheet_button_branches bb
             JOIN branches b ON b.id=bb.branch_id ORDER BY b.name
         '''):
             names.setdefault(row['button_id'], []).append(row['name'])
+            branch_ids.setdefault(row['button_id'], []).append(str(row['id']))
         for row in buttons:
             row['branch_names'] = names.get(row['id'], [])
+            row['branch_ids'] = branch_ids.get(row['id'], [])
+            row['kind'] = 'file' if row['file_name'] else 'link'
+        branch_groups = get_branch_groups(conn)
     return render_template('shift_sheet_settings.html', buttons=buttons, branches=branches,
-                           form=form, selected=selected, error=error), status
+                           branch_groups=branch_groups,
+                           form=form, selected=selected, error=error,
+                           open_editor=bool(button_id or error),
+                           file_accept=','.join(SHIFT_SHEET_FILE_TYPES)), status
+
+
+@app.route('/shift-sheet/buttons/<int:button_id>/file')
+@login_required
+def shift_sheet_button_file(button_id):
+    with get_db() as conn:
+        # Настройщики видят все файлы, сотрудники — только файлы своих подразделений.
+        if not item_visible('shift_sheet_settings'):
+            allowed = conn.execute('SELECT branch_id FROM shift_sheet_button_branches WHERE button_id=?',
+                                   (button_id,)).fetchall()
+            if not set(_session_branch_ids()).intersection(row['branch_id'] for row in allowed):
+                abort(404)
+        file = conn.execute('SELECT * FROM shift_sheet_button_files WHERE button_id=?', (button_id,)).fetchone()
+        if not file:
+            abort(404)
+    response = send_file(io.BytesIO(file['data']), mimetype=file['content_type'],
+                         download_name=file['filename'], as_attachment=file['content_type'] != 'application/pdf')
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Content-Security-Policy'] = "sandbox; default-src 'none'; frame-ancestors 'self'"
+    return response
 
 
 @app.route('/settings/shift-sheet/<int:button_id>/delete', methods=['POST'])

@@ -1,11 +1,12 @@
 {# Компактный переиспользуемый выбор филиалов.
    Параметры: branches, branch_groups, selected_ids (список str/int), bs_id (уникальный префикс).
-   Рендерит чекбоксы name="branch_ids" — оборачивающая форма должна сама их отправить (GET). #}
+   bs_empty_label — необязательно, текст при пустом выборе (по умолчанию «Свои филиалы»).
+   Рендерит чекбоксы name="branch_ids" — оборачивающая форма сама отправляет их. #}
 <div class="dropdown d-inline-block">
     <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle" id="{{ bs_id }}-btn"
-            data-bs-toggle="dropdown" data-bs-auto-close="outside">
+            data-bs-toggle="dropdown" data-bs-auto-close="outside" data-empty-label="{{ bs_empty_label|default('Свои филиалы') }}">
         <i class="bi bi-shop me-1"></i>
-        <span id="{{ bs_id }}-label">{% if selected_ids %}Выбрано: {{ selected_ids|length }}{% else %}Свои филиалы{% endif %}</span>
+        <span id="{{ bs_id }}-label">{% if selected_ids %}Выбрано: {{ selected_ids|length }}{% else %}{{ bs_empty_label|default('Свои филиалы') }}{% endif %}</span>
     </button>
     <ul class="dropdown-menu p-2 shadow" style="min-width:220px;max-height:340px;overflow-y:auto">
         {% if branch_groups %}
@@ -42,6 +43,7 @@ function bsSelectGroup(id, ids) {
 function bsUpdateLabel(id) {
     var checked = document.querySelectorAll('.' + id + '-cb:checked').length;
     var label = document.getElementById(id + '-label');
-    if (label) label.textContent = checked ? ('Выбрано: ' + checked) : 'Свои филиалы';
+    var button = document.getElementById(id + '-btn');
+    if (label) label.textContent = checked ? ('Выбрано: ' + checked) : (button.dataset.emptyLabel || 'Свои филиалы');
 }
 </script>

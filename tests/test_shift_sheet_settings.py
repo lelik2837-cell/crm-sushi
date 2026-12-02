@@ -1,5 +1,6 @@
 """Shift sheet links: CRUD, branch isolation and access on a temporary database."""
 import importlib.util
+import io
 import os
 from pathlib import Path
 import sys
@@ -91,7 +92,7 @@ class ShiftSheetSettingsTests(unittest.TestCase):
         html = self.save(title='Сохранить введённое', url='bad').get_data(as_text=True)
         self.assertIn('value="Сохранить введённое"', html)
         self.assertIn('value="bad"', html)
-        self.assertIn(f'id="button-branch-{self.branch}" data-active="1" checked', html)
+        self.assertRegex(html, rf'name="branch_ids" value="{self.branch}"\s+checked')
 
     def test_multiple_branches_closed_shift_and_escaped_title(self):
         self.assertEqual(self.save(title='<script>alert(1)</script>', branch_ids=[str(self.branch), str(self.branch), str(self.other_branch)]).status_code, 302)
@@ -139,6 +140,109 @@ class ShiftSheetSettingsTests(unittest.TestCase):
         self.module.init_db()
         self.assertEqual(self.rows(), original)
         self.assertEqual(len(self.rows('shift_sheet_button_branches')), 1)
+
+    def upload(self, payload=b'%PDF-1.4\nTest document\n%%EOF', filename='Инструкция.pdf', **changes):
+        return self.save(kind='file', file=(io.BytesIO(payload), filename), **changes)
+
+    def test_file_upload_download_and_shift_branch_access(self):
+        self.assertEqual(self.upload().status_code, 302)
+        button = self.rows()[0]
+        self.assertEqual(button['url'], '')
+        url = f'/shift-sheet/buttons/{button["id"]}/file'
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, 'application/pdf')
+        self.assertTrue(response.headers['Content-Disposition'].startswith('inline;'))
+        self.assertIn("filename*=UTF-8''", response.headers['Content-Disposition'])
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
+        self.assertEqual(response.data, self.rows('shift_sheet_button_files')[0]['data'])
+        self.assertIn(url, self.client.get(f'/shift/{self.shifts[0]}').get_data(as_text=True))
+        self.assertNotIn(url, self.client.get(f'/shift/{self.shifts[1]}').get_data(as_text=True))
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.other_branch])
+        self.assertEqual(self.client.get(url).status_code, 404)
+        with self.client.session_transaction() as session:
+            session['branch_ids'] = [self.branch]
+        self.assertEqual(self.client.get(url).status_code, 200)
+        with self.client.session_transaction() as session:
+            session.clear()
+        self.assertIn('/login', self.client.get(url).location)
+
+    def test_file_retention_replacement_conversion_and_cascade(self):
+        self.upload()
+        button_id = self.rows()[0]['id']
+        original = self.rows('shift_sheet_button_files')
+        self.assertEqual(self.save(button_id=button_id, kind='file', title='Новое название').status_code, 302)
+        self.assertEqual(self.rows('shift_sheet_button_files'), original)
+        self.module.init_db()
+        self.assertEqual(self.rows('shift_sheet_button_files'), original)
+        self.assertEqual(self.upload(filename='Замена.pdf', payload=b'%PDF-1.7\nNew', button_id=button_id).status_code, 302)
+        self.assertEqual(self.rows('shift_sheet_button_files')[0]['filename'], 'Замена.pdf')
+        self.assertEqual(self.rows('shift_sheet_button_files')[0]['data'], b'%PDF-1.7\nNew')
+        self.assertEqual(self.save(button_id=button_id, kind='link').status_code, 302)
+        self.assertEqual(self.rows('shift_sheet_button_files'), [])
+        self.assertEqual(self.client.get(f'/shift-sheet/buttons/{button_id}/file').status_code, 404)
+        self.assertEqual(self.upload(button_id=button_id).status_code, 302)
+        self.client.post(f'/settings/shift-sheet/{button_id}/delete')
+        self.assertEqual(self.rows('shift_sheet_button_files'), [])
+
+    def test_invalid_upload_does_not_change_existing_file_or_branches(self):
+        self.upload()
+        button = self.rows()[0]
+        files = self.rows('shift_sheet_button_files')
+        branches = self.rows('shift_sheet_button_branches')
+        for filename, payload in [('bad.pdf', b'not a PDF'), ('empty.pdf', b''),
+                                  ('active.html', b'<script>alert(1)</script>'),
+                                  ('image.svg', b'<svg/>'),
+                                  ('big.txt', b'a' * (self.module.SHIFT_SHEET_FILE_LIMIT + 1))]:
+            with self.subTest(filename=filename):
+                response = self.upload(payload=payload, filename=filename, button_id=button['id'],
+                                       title='Не сохранять', branch_ids=[str(self.other_branch)])
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.rows(), [button])
+                self.assertEqual(self.rows('shift_sheet_button_files'), files)
+                self.assertEqual(self.rows('shift_sheet_button_branches'), branches)
+        self.assertEqual(self.save(kind='file').status_code, 400)
+        self.assertEqual(self.save(kind='unknown').status_code, 400)
+
+    def test_non_pdf_download_filename_and_upload_permissions(self):
+        self.assertEqual(self.upload(payload=b'Notes', filename='../Заметки.txt').status_code, 302)
+        button_id = self.rows()[0]['id']
+        self.assertEqual(self.rows('shift_sheet_button_files')[0]['filename'], 'Заметки.txt')
+        url = f'/shift-sheet/buttons/{button_id}/file'
+        response = self.client.get(url)
+        self.assertTrue(response.headers['Content-Disposition'].startswith('attachment;'))
+        self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.other_branch])
+        self.assertEqual(self.upload().status_code, 302)
+        self.assertEqual(len(self.rows()), 1)
+        with self.module.get_db() as conn:
+            conn.execute("INSERT INTO role_menu_permissions(role,item_code,visible,branch_scope) VALUES('admin','shift_sheet_settings',1,'own_only')")
+            conn.commit()
+        self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_file_access_is_revoked_when_branch_assignment_changes(self):
+        self.upload()
+        button_id = self.rows()[0]['id']
+        self.save(button_id=button_id, kind='file', branch_ids=[str(self.other_branch)])
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.branch])
+        self.assertEqual(self.client.get(f'/shift-sheet/buttons/{button_id}/file').status_code, 404)
+
+    def test_compact_list_and_modal_error_state(self):
+        self.upload()
+        html = self.client.get('/settings/shift-sheet').get_data(as_text=True)
+        self.assertIn('<div class="card mb-2 sheet-button-row"', html)
+        self.assertNotIn('<details', html)
+        self.assertIn('enctype="multipart/form-data"', html)
+        self.assertIn('data-bs-auto-close="outside"', html)
+        self.assertNotIn('\n    modal.show();\n})();', html)
+        html = self.client.get('/settings/shift-sheet?edit=' + str(self.rows()[0]['id'])).get_data(as_text=True)
+        self.assertIn('\n    modal.show();\n})();', html)
+        html = self.save(kind='file').get_data(as_text=True)
+        self.assertIn('Выберите файл для кнопки.', html)
+        self.assertIn('\n    modal.show();\n})();', html)
 
 
 if __name__ == '__main__':

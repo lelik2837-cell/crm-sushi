@@ -1,93 +1,178 @@
 {% extends 'base.html' %}
 {% block title %}Настройка листа смены{% endblock %}
 {% block content %}
+<style>
+    .sheet-button-row { display:flex; flex-direction:row; flex-wrap:wrap; align-items:center; gap:12px; padding:14px 16px; }
+    .sheet-button-title { flex:1; min-width:0; overflow-wrap:anywhere; }
+    #button-editor .modal-body { padding:20px; }
+</style>
 <div class="container-fluid py-4" style="max-width:1100px">
-    <h4 class="mb-2"><i class="bi bi-layout-text-window me-2"></i>Настройка листа смены</h4>
-    <p class="text-muted">Кнопки отображаются в листе смены выбранных подразделений над разменом и промокодом листовки. Ссылки открываются в новой вкладке.</p>
-    <div class="card mb-4" id="button-editor">
-        <div class="card-header fw-semibold">{{ 'Редактировать кнопку' if form.id else 'Добавить кнопку' }}</div>
-        <div class="card-body">
-            {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
-            <form method="POST" action="{{ url_for('shift_sheet_settings') }}">
-                <input type="hidden" name="button_id" value="{{ form.id }}">
-                <div class="row g-3 mb-3">
-                    <div class="col-md-4">
-                        <label class="form-label" for="button-title">Название кнопки</label>
-                        <input class="form-control" id="button-title" name="title" value="{{ form.title }}" maxlength="80" placeholder="Например, Инструкция" required>
-                    </div>
-                    <div class="col-md-8">
-                        <label class="form-label" for="button-url">Ссылка</label>
-                        <input class="form-control" id="button-url" name="url" type="url" value="{{ form.url }}" maxlength="2048" placeholder="https://example.com" required>
-                    </div>
-                </div>
-                <fieldset class="mb-3">
-                    <legend class="fs-6 mb-2">Подразделения</legend>
-                    <div class="form-text mb-2">Выберите хотя бы одно подразделение, в котором будет видна кнопка.</div>
-                    <div class="d-flex flex-wrap gap-2 mb-2">
-                        <button type="button" class="btn btn-sm btn-outline-secondary" data-select-branches="all">Выбрать все действующие</button>
-                        <button type="button" class="btn btn-sm btn-outline-secondary" data-select-branches="none">Снять выбор</button>
-                    </div>
-                    <div class="row g-2">
-                        {% for branch in branches %}
-                        <div class="col-sm-6 col-lg-4">
-                            <div class="form-check">
-                                <input class="form-check-input" type="checkbox" name="branch_ids" value="{{ branch.id }}" id="button-branch-{{ branch.id }}" data-active="{{ branch.is_active }}" {% if branch.id|string in selected %}checked{% endif %}>
-                                <label class="form-check-label" for="button-branch-{{ branch.id }}">{{ branch.name }}{% if not branch.is_active %} <span class="text-muted">(неактивно)</span>{% endif %}</label>
-                            </div>
-                        </div>
-                        {% endfor %}
-                    </div>
-                </fieldset>
-                <button class="btn btn-primary" type="submit">{{ 'Сохранить изменения' if form.id else 'Добавить кнопку' }}</button>
-                {% if form.id %}<a href="{{ url_for('shift_sheet_settings') }}" class="btn btn-outline-secondary ms-2">Отмена</a>{% endif %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-2">
+        <h4 class="mb-0"><i class="bi bi-layout-text-window me-2"></i>Настройка листа смены</h4>
+        <button type="button" class="btn btn-primary" id="add-sheet-button"><i class="bi bi-plus-lg me-1"></i>Добавить кнопку</button>
+    </div>
+    <p class="text-muted mb-4">Ссылки и файлы в листе смены выбранных подразделений — над разменом и промокодом листовки.</p>
+    <h6 class="text-muted mb-3">Добавленные кнопки · {{ buttons|length }}</h6>
+    {% for button in buttons %}
+    <div class="card mb-2 sheet-button-row" id="sheet-button-{{ button.id }}">
+        <i class="bi {{ 'bi-file-earmark-text' if button.file_name else 'bi-link-45deg' }} text-primary" aria-hidden="true"></i>
+        <div class="sheet-button-title" style="flex:1 1 200px">
+            <a class="fw-semibold text-decoration-none" href="{{ url_for('shift_sheet_button_file', button_id=button.id) if button.file_name else button.url }}" target="_blank" rel="noopener noreferrer">{{ button.title }}</a>
+            <div class="small text-muted mt-1">{{ 'Файл · ' + button.file_name if button.file_name else 'Ссылка' }}</div>
+            <div class="small text-muted text-truncate" title="{{ button.branch_names|join(', ') }}">{{ button.branch_names|join(', ') or 'Подразделения не выбраны' }}</div>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+            <button type="button" class="btn btn-sm btn-outline-primary" data-edit-button="{{ button.id }}">Редактировать</button>
+            <form method="POST" action="{{ url_for('shift_sheet_button_delete', button_id=button.id) }}" data-delete-button>
+                <button type="submit" class="btn btn-sm btn-outline-danger">Удалить</button>
             </form>
         </div>
     </div>
-    <h5 class="mb-3">Добавленные кнопки <span class="text-muted">({{ buttons|length }})</span></h5>
-    {% for button in buttons %}
-    <div class="card mb-3">
-        <div class="card-body d-flex flex-wrap justify-content-between gap-3">
-            <div style="min-width:0; flex:1 1 240px; overflow-wrap:anywhere">
-                <div class="fw-semibold mb-1">{{ button.title }}</div>
-                <a href="{{ button.url }}" target="_blank" rel="noopener noreferrer" class="small">{{ button.url }} <i class="bi bi-box-arrow-up-right"></i></a>
-                <div class="small text-muted mt-2">Подразделения: {{ button.branch_names|join(', ') or 'Не выбраны — кнопка нигде не отображается' }}</div>
-            </div>
-            <div class="d-flex align-items-start flex-wrap gap-2">
-                <a class="btn btn-sm btn-outline-primary" href="{{ url_for('shift_sheet_settings', edit=button.id) }}#button-editor">Редактировать</a>
-                <form method="POST" action="{{ url_for('shift_sheet_button_delete', button_id=button.id) }}" data-delete-button>
-                    <button type="submit" class="btn btn-sm btn-outline-danger">Удалить</button>
-                </form>
-            </div>
-        </div>
-    </div>
     {% else %}
-    <div class="text-muted border rounded p-4 text-center">Кнопок пока нет. Добавьте первую кнопку в форме выше.</div>
+    <div class="text-muted border rounded p-4 text-center">Кнопок пока нет. Нажмите «Добавить кнопку», чтобы создать первую.</div>
     {% endfor %}
 </div>
+
+<div class="modal fade" id="button-editor" tabindex="-1" aria-labelledby="button-editor-title" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="button-editor-title">{{ 'Редактировать кнопку' if form.id else 'Добавить кнопку' }}</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Закрыть"></button>
+            </div>
+            <form method="POST" action="{{ url_for('shift_sheet_settings') }}" enctype="multipart/form-data" id="sheet-button-form">
+                <input type="hidden" name="button_id" id="button-id" value="{{ form.id }}">
+                <div class="modal-body">
+                    <div class="alert alert-danger{% if not error %} d-none{% endif %}" role="alert" id="button-error">{{ error or '' }}{% if error and form.kind == 'file' %} Если вы выбирали новый файл, прикрепите его повторно.{% endif %}</div>
+                    <div class="mb-3">
+                        <label class="form-label" for="button-title">Название кнопки</label>
+                        <input class="form-control" id="button-title" name="title" value="{{ form.title }}" maxlength="80" placeholder="Например, Инструкция" required>
+                    </div>
+                    <fieldset class="mb-3">
+                        <legend class="fs-6 mb-2">Что открывает кнопка</legend>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input" type="radio" name="kind" id="button-kind-link" value="link" {% if form.kind != 'file' %}checked{% endif %}>
+                            <label class="form-check-label" for="button-kind-link">Ссылка</label>
+                        </div>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input" type="radio" name="kind" id="button-kind-file" value="file" {% if form.kind == 'file' %}checked{% endif %}>
+                            <label class="form-check-label" for="button-kind-file">Файл</label>
+                        </div>
+                    </fieldset>
+                    <div class="mb-3" id="button-link-fields">
+                        <label class="form-label" for="button-url">Ссылка</label>
+                        <input class="form-control" id="button-url" name="url" type="url" value="{{ form.url }}" maxlength="2048" placeholder="https://example.com">
+                    </div>
+                    <div class="mb-3" id="button-file-fields">
+                        <label class="form-label" for="button-file">Файл</label>
+                        <div class="small text-muted mb-2" id="current-file"></div>
+                        <input class="form-control" id="button-file" name="file" type="file" accept="{{ file_accept }}">
+                        <div class="form-text">PDF, Word, Excel, PowerPoint, TXT, CSV, JPG, PNG, WebP — до 10 МБ. PDF откроется в новой вкладке, остальные файлы скачаются.</div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label d-block" for="sheet-btn">Подразделения</label>
+                        {% with bs_id='sheet', selected_ids=selected, bs_empty_label='Выберите подразделения' %}
+                            {% include '_branch_selector.html' %}
+                        {% endwith %}
+                        <div class="form-text" id="branch-picker-help">Выберите одно или несколько подразделений.</div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Отмена</button>
+                    <button class="btn btn-primary" type="submit" id="save-sheet-button">{{ 'Сохранить изменения' if form.id else 'Добавить кнопку' }}</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+<script type="application/json" id="sheet-buttons-data">{{ buttons|tojson }}</script>
 {% endblock %}
 {% block scripts %}
 <script>
-document.querySelectorAll('[data-select-branches]').forEach(button => {
-    button.addEventListener('click', () => {
-        document.querySelectorAll('input[name="branch_ids"]').forEach(cb => {
-            cb.checked = button.dataset.selectBranches === 'all' && cb.dataset.active === '1';
+(() => {
+    const buttons = JSON.parse(document.getElementById('sheet-buttons-data').textContent);
+    const editor = document.getElementById('button-editor');
+    const form = document.getElementById('sheet-button-form');
+    const modal = bootstrap.Modal.getOrCreateInstance(editor);
+    const fileInput = document.getElementById('button-file');
+    const urlInput = document.getElementById('button-url');
+    const checkboxes = Array.from(form.querySelectorAll('input[name="branch_ids"]'));
+    let currentFile = {{ form.file_name|tojson }};
+
+    function updateKind() {
+        const isFile = document.getElementById('button-kind-file').checked;
+        document.getElementById('button-link-fields').hidden = isFile;
+        document.getElementById('button-file-fields').hidden = !isFile;
+        urlInput.required = !isFile;
+        urlInput.disabled = isFile;
+        fileInput.disabled = !isFile;
+        fileInput.required = isFile && !currentFile;
+        document.getElementById('current-file').textContent = currentFile ? 'Прикреплён: ' + currentFile + '. Выберите новый файл, только если хотите его заменить.' : '';
+    }
+    function updateBranchLabel() {
+        bsUpdateLabel('sheet');
+    }
+    function openEditor(button) {
+        form.reset();
+        document.getElementById('button-error').classList.add('d-none');
+        document.getElementById('button-id').value = button ? button.id : '';
+        document.getElementById('button-title').value = button ? button.title : '';
+        urlInput.value = button ? button.url : '';
+        currentFile = button ? button.file_name : null;
+        document.getElementById('button-kind-file').checked = !!currentFile;
+        document.getElementById('button-kind-link').checked = !currentFile;
+        checkboxes.forEach(cb => { cb.checked = !!button && button.branch_ids.includes(cb.value); });
+        document.getElementById('button-editor-title').textContent = button ? 'Редактировать кнопку' : 'Добавить кнопку';
+        document.getElementById('save-sheet-button').textContent = button ? 'Сохранить изменения' : 'Добавить кнопку';
+        updateKind();
+        updateBranchLabel();
+        modal.show();
+    }
+    document.getElementById('add-sheet-button').addEventListener('click', () => openEditor(null));
+    document.querySelectorAll('[data-edit-button]').forEach(el => el.addEventListener('click', () => openEditor(buttons.find(b => String(b.id) === el.dataset.editButton))));
+    form.querySelectorAll('input[name="kind"]').forEach(el => el.addEventListener('change', updateKind));
+    checkboxes.forEach(cb => cb.addEventListener('change', updateBranchLabel));
+    fileInput.addEventListener('change', () => {
+        fileInput.setCustomValidity(fileInput.files[0] && fileInput.files[0].size > 10 * 1024 * 1024 ? 'Максимальный размер файла — 10 МБ.' : '');
+        fileInput.reportValidity();
+    });
+    editor.addEventListener('shown.bs.modal', () => document.getElementById('button-title').focus());
+    editor.addEventListener('hidden.bs.modal', () => {
+        bootstrap.Dropdown.getInstance(document.getElementById('sheet-btn'))?.hide();
+        fileInput.setCustomValidity('');
+        if (location.search) history.replaceState(null, '', {{ url_for('shift_sheet_settings')|tojson }});
+    });
+
+    const stateKey = 'shift-sheet-settings-state';
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(stateKey) || 'null');
+        sessionStorage.removeItem(stateKey);
+        if (saved) {
+            requestAnimationFrame(() => window.scrollTo(0, Number(saved.scroll) || 0));
+        }
+    } catch (e) {}
+    document.querySelectorAll('form[method="POST"]').forEach(el => {
+        el.addEventListener('submit', event => {
+            if (el.hasAttribute('data-delete-button') && !confirm('Удалить кнопку из листов смены?')) {
+                event.preventDefault();
+                return;
+            }
+            if (el === form && !checkboxes.some(cb => cb.checked)) {
+                event.preventDefault();
+                const error = document.getElementById('button-error');
+                error.textContent = 'Выберите хотя бы одно подразделение.';
+                error.classList.remove('d-none');
+                document.getElementById('sheet-btn').focus();
+                return;
+            }
+            try {
+                sessionStorage.setItem(stateKey, JSON.stringify({scroll: window.scrollY}));
+            } catch (e) {}
         });
     });
-});
-const scrollKey = 'shift-sheet-settings-scroll';
-try {
-    const saved = sessionStorage.getItem(scrollKey);
-    sessionStorage.removeItem(scrollKey);
-    if (saved !== null) requestAnimationFrame(() => window.scrollTo(0, Number(saved) || 0));
-} catch (e) {}
-document.querySelectorAll('form[method="POST"]').forEach(form => {
-    form.addEventListener('submit', event => {
-        if (form.hasAttribute('data-delete-button') && !confirm('Удалить кнопку из листов смены?')) {
-            event.preventDefault();
-            return;
-        }
-        try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (e) {}
-    });
-});
+    updateKind();
+    updateBranchLabel();
+    {% if open_editor %}modal.show();{% endif %}
+})();
 </script>
 {% endblock %}
