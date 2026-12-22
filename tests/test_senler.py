@@ -6,6 +6,8 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch, Mock
 
@@ -958,6 +960,122 @@ class SenlerTests(unittest.TestCase):
         incoming(4,'message_deny',{'user_id':123})
         self.assertEqual(self.one('senler_subscribers')['status'],'blocked')
         self.assertEqual(self.one('senler_outbox','campaign_id=?',(campaign,))['status'],'cancelled')
+
+    def vk_queue(self, size):
+        channel = self.channel('vk')
+        for uid in range(1, size + 1):
+            self.sub(channel, str(uid))
+        campaign = self.campaign([channel])
+        self.post('campaigns/{}/launch'.format(campaign))
+        self.service.api_factory = BotAPI
+        return channel, campaign
+
+    def vk_response(self, data):
+        response = Mock(ok=True, status_code=200, headers={})
+        response.json.return_value = {'response': data.get('random_id') or {'is_allowed': 1}}
+        return response
+
+    def test_vk_workers_share_request_budget_and_keep_individual_ids(self):
+        self.vk_queue(8)
+        barrier = threading.Barrier(self.service.VK_WORKERS, timeout=3)
+        calls, sent = [], {}
+        def request(session, verb, url, **kwargs):
+            data = kwargs['data']
+            calls.append((time.monotonic(), session))
+            if len(calls) <= self.service.VK_WORKERS:
+                barrier.wait()
+            if 'random_id' in data:
+                sent[data['user_id']] = data['random_id']
+            return self.vk_response(data)
+        with patch('requests.Session.request', new=request):
+            self.service.tick(seconds=5)
+        self.assertEqual(len(calls), 16)
+        self.assertEqual(len(set(session for _, session in calls)), 4)
+        self.assertGreaterEqual(calls[-1][0] - calls[0][0], 15 / 16 - 0.02)
+        self.assertEqual(len(set(sent.values())), 8)
+        with self.service.db() as conn:
+            self.assertEqual(sent, dict(conn.execute("""SELECT s.external_user_id,o.id FROM senler_outbox o
+                JOIN senler_subscribers s ON o.subscriber_id=s.id WHERE o.status='sent' AND o.attempts=1""")))
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM senler_messages').fetchone()[0], 8)
+        self.assertEqual(self.one('senler_campaigns')['status'], 'completed')
+
+    def test_vk_throttle_blocks_claimed_and_new_jobs_and_slows_restart(self):
+        channel, campaign = self.vk_queue(6)
+        calls = []
+        def request(verb, url, **kwargs):
+            calls.append(url)
+            response = Mock(ok=True, status_code=200, headers={'Retry-After': '30'})
+            response.json.return_value = {'error': {'error_code': 6}}
+            return response
+        with patch('requests.Session.request', side_effect=request):
+            self.service.tick(seconds=2)
+        self.assertEqual(len(calls), 1)
+        state = self.one('senler_channels')
+        self.assertGreaterEqual(state['vk_retry_at'], now() + 29)
+        self.assertEqual(state['vk_slow_until'], state['vk_retry_at'] + 120)
+        with self.service.db() as conn:
+            self.assertEqual(tuple(conn.execute("""SELECT count(*),sum(attempts),min(due_at)
+                FROM senler_outbox WHERE status='pending'""").fetchone()), (6, 1, state['vk_retry_at']))
+        self.service = SenlerService(self.service.get_db, self.path, BotAPI)
+        self.post('campaigns/{}/cancel'.format(campaign))
+        self.post('campaigns/{}/launch'.format(self.campaign([channel])))
+        with patch('requests.Session.request', side_effect=AssertionError('cooldown')):
+            self.service.tick(seconds=1)
+        with self.service.db() as conn:
+            conn.execute('UPDATE senler_channels SET vk_retry_at=0')
+        with patch('requests.Session.request', side_effect=lambda *a, **kw: self.vk_response(kw['data'])), \
+                patch('senler_core.time.sleep') as sleep:
+            self.service.tick(seconds=2)
+        self.assertTrue(any(call.args[0] > 0.1 for call in sleep.call_args_list))
+        self.assertIsNone(self.one('senler_outbox', "status IN ('pending','sending')"))
+
+    def test_vk_pause_cancel_and_opt_out_during_permission_check(self):
+        channel, campaign = self.vk_queue(1)
+        def intercept(action):
+            def request(verb, url, **kwargs):
+                self.assertTrue(url.endswith('messages.isMessagesFromGroupAllowed'))
+                with self.service.db() as conn:
+                    if action == 'unsubscribe':
+                        self.service.stop_subscriber(conn, 1)
+                    else:
+                        conn.execute('UPDATE senler_campaigns SET status=? WHERE id=?', (action, campaign))
+                return self.vk_response(kwargs['data'])
+            with patch('requests.Session.request', side_effect=request) as call:
+                self.service.tick(seconds=1)
+                call.assert_called_once()
+        intercept('paused')
+        job = self.one('senler_outbox')
+        self.assertEqual((job['status'], job['attempts']), ('pending', 0))
+        self.post('campaigns/{}/resume'.format(campaign))
+        intercept('cancelled')
+        self.assertEqual(self.one('senler_outbox')['status'], 'cancelled')
+        campaign = self.campaign([channel])
+        self.post('campaigns/{}/launch'.format(campaign))
+        intercept('unsubscribe')
+        self.assertEqual(self.one('senler_outbox', 'campaign_id=?', (campaign,))['status'], 'cancelled')
+        self.assertIsNone(self.one('senler_messages'))
+
+    def test_vk_429_without_json_retries_with_same_random_id(self):
+        self.vk_queue(1)
+        ids = []
+        def request(verb, url, **kwargs):
+            data = kwargs['data']
+            if 'random_id' in data:
+                ids.append(data['random_id'])
+                if len(ids) == 1:
+                    response = Mock(status_code=429, headers={'Retry-After': '15'})
+                    response.json.side_effect = ValueError
+                    return response
+            return self.vk_response(data)
+        with patch('requests.Session.request', side_effect=request):
+            self.service.tick(seconds=1)
+            self.assertGreaterEqual(self.one('senler_channels')['vk_retry_at'], now() + 15)
+            with self.service.db() as conn:
+                conn.execute('UPDATE senler_channels SET vk_retry_at=0')
+                conn.execute('UPDATE senler_outbox SET due_at=0')
+            self.service.tick(seconds=1)
+        self.assertEqual(ids, [1, 1])
+        self.assertEqual(self.one('senler_outbox')['status'], 'sent')
 
     def test_vk_photo_and_queue_survive_retry_and_worker_restart(self):
         channel=self.channel('vk');self.sub(channel);self.sub(channel,'456')

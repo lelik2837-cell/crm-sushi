@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -116,6 +117,7 @@ def init_schema(conn):
             event_key TEXT NOT NULL, body_json TEXT NOT NULL, created_at INTEGER NOT NULL, processed_at INTEGER,
             UNIQUE(channel_id,event_key)
         );
+        CREATE INDEX IF NOT EXISTS senler_pending_events ON senler_events(channel_id) WHERE processed_at IS NULL;
         CREATE TABLE IF NOT EXISTS senler_telegram_polling (
             channel_id INTEGER PRIMARY KEY REFERENCES senler_channels(id),
             next_offset INTEGER NOT NULL DEFAULT 0,
@@ -129,6 +131,10 @@ def init_schema(conn):
     # Serialize upgrades when several gunicorn workers start together.
     conn.execute('BEGIN IMMEDIATE')
     columns = {row[1] for row in conn.execute('PRAGMA table_info(senler_channels)')}
+    if 'vk_retry_at' not in columns:
+        conn.execute('ALTER TABLE senler_channels ADD COLUMN vk_retry_at INTEGER NOT NULL DEFAULT 0')
+    if 'vk_slow_until' not in columns:
+        conn.execute('ALTER TABLE senler_channels ADD COLUMN vk_slow_until INTEGER NOT NULL DEFAULT 0')
     if 'unsubscribe_label' not in columns:
         conn.execute("ALTER TABLE senler_channels ADD COLUMN unsubscribe_label TEXT NOT NULL DEFAULT 'Отписаться'")
     if 'unsubscribe_enabled' not in columns:
@@ -355,12 +361,21 @@ def parse_import(raw):
     return result, {'valid': len(result) - excluded, 'invalid': invalid, 'duplicates': duplicate, 'excluded': excluded}
 
 
+class _DeferCampaign(Exception):
+    """A claimed VK job is no longer eligible. No messages.send was issued."""
+
+
 class SenlerService:
+    VK_WORKERS = 4
+    VK_REQUESTS_PER_SECOND = 16
     READ_POLL_PEERS = 1000
 
     def __init__(self, get_db, database_path, api_factory=BotAPI):
         self.get_db, self.database_path, self.api_factory = get_db, database_path, api_factory
-        self._telegram_sessions = threading.local()
+        self._send_sessions = threading.local()
+        self._vk_lock = threading.Lock()
+        self._vk_next_request = 0.0
+        self._asset_lock = threading.Lock()
 
     @contextmanager
     def db(self):
@@ -396,11 +411,11 @@ class SenlerService:
             token = self.cipher().decrypt(channel['token'].encode()).decode()
         except InvalidToken:
             raise ValueError('Не удалось прочитать ключ канала. Проверьте ключ шифрования CRM.')
-        if requester is None and reuse_connection and channel['kind'] == 'telegram':
+        if requester is None and reuse_connection and channel['kind'] in ('telegram', 'vk'):
             # Pool per sending thread, independent of the long-poll connection.
-            if not hasattr(self._telegram_sessions, 'session'):
-                self._telegram_sessions.session = requests.Session()
-            requester = self._telegram_sessions.session.request
+            if not hasattr(self._send_sessions, channel['kind']):
+                setattr(self._send_sessions, channel['kind'], requests.Session())
+            requester = getattr(self._send_sessions, channel['kind']).request
         if requester is not None:
             return self.api_factory(channel, token, requester=requester)
         return self.api_factory(channel, token)
@@ -604,6 +619,45 @@ class SenlerService:
             conn.execute("UPDATE senler_runs SET status='paused',node_id=?,nonce=? WHERE id=?", (node['next'], secrets.token_hex(4), run['id']))
             conn.execute('UPDATE senler_subscribers SET bot_paused=1,unread=MAX(unread,1) WHERE id=?', (sub['id'],))
 
+    def _before_vk_request(self, job, channel):
+        # One budget for all sending threads. Never hold a DB transaction while
+        # waiting for a slot, or the pacing lock while waiting for the network.
+        with self._vk_lock:
+            remaining = self._vk_next_request - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            with self.db() as conn:
+                ready = conn.execute("""SELECT 1 FROM senler_campaigns p
+                    JOIN senler_channels c ON c.id=? JOIN senler_subscribers s ON s.id=?
+                    WHERE p.id=? AND p.status='running' AND c.status='connected'
+                    AND c.vk_retry_at<=? AND s.status='active'
+                    AND NOT EXISTS (SELECT 1 FROM senler_events WHERE channel_id=c.id AND processed_at IS NULL)""",
+                    (channel['id'], job['subscriber_id'], job['campaign_id'], now())).fetchone()
+            if not ready:
+                raise _DeferCampaign
+            interval = (2 if channel['vk_slow_until'] > now() else 1) / self.VK_REQUESTS_PER_SECOND
+            self._vk_next_request = time.monotonic() + interval
+
+    def _delivery_asset(self, api, channel, asset_id, user_id):
+        if not asset_id:
+            return None
+        # Concurrent recipients share the same upload. On a cache hit skip the
+        # image BLOB altogether. The DB connection is closed before uploading.
+        with self._asset_lock:
+            with self.db() as conn:
+                cached = conn.execute('SELECT payload_json FROM senler_asset_channels WHERE asset_id=? AND channel_id=?',
+                                      (asset_id, channel['id'])).fetchone()
+                if cached:
+                    return {'id': asset_id, 'remote_payload': json.loads(cached['payload_json'])}
+                row = conn.execute('SELECT * FROM senler_assets WHERE id=?', (asset_id,)).fetchone()
+                asset = dict(row) if row else None
+            if asset and channel['kind'] in ('vk', 'max'):
+                asset['remote_payload'] = api.upload_asset(asset, user_id)
+                with self.db() as conn:
+                    conn.execute('INSERT OR REPLACE INTO senler_asset_channels VALUES (?,?,?)',
+                                 (asset_id, channel['id'], dumps(asset['remote_payload'])))
+            return asset
+
     def _delivery(self, job):
         with self.db() as conn:
             channel = dict(conn.execute('SELECT * FROM senler_channels WHERE id=?', (job['channel_id'],)).fetchone())
@@ -618,21 +672,20 @@ class SenlerService:
                     conn.execute('UPDATE senler_outbox SET due_at=? WHERE id=?', (now() + 30, job['id']))
                 return
             body = json.loads(job['body_json'])
-            asset = conn.execute('SELECT * FROM senler_assets WHERE id=?', (body.get('asset_id'),)).fetchone()
-            asset = dict(asset) if asset else None
-            if asset:
-                cached = conn.execute('SELECT payload_json FROM senler_asset_channels WHERE asset_id=? AND channel_id=?', (asset['id'],channel['id'])).fetchone()
-                if cached:
-                    asset['remote_payload'] = json.loads(cached['payload_json'])
         state, external_id, error, delay, blocked = 'sent', '', '', 0, False
+        vk_campaign = channel['kind'] == 'vk' and job['kind'] == 'campaign'
+        throttled = 0
         try:
             api = self.api(channel, reuse_connection=True)
-            if asset and channel['kind'] in ('vk', 'max') and 'remote_payload' not in asset:
-                asset['remote_payload'] = api.upload_asset(asset, sub['external_user_id'])
-                with self.db() as conn:
-                    conn.execute('INSERT OR REPLACE INTO senler_asset_channels VALUES (?,?,?)', (asset['id'],channel['id'],dumps(asset['remote_payload'])))
+            if vk_campaign:
+                api.before_vk_request = lambda: self._before_vk_request(job, channel)
+            asset = self._delivery_asset(api, channel, body.get('asset_id'), sub['external_user_id'])
             external_id = api.send(sub['external_user_id'], body, job['id'], asset=asset)
+        except _DeferCampaign:
+            state = 'pending'
         except DeliveryError as exc:
+            if channel['kind'] == 'vk' and exc.api_code in (6, 9, 29, 429):
+                throttled = now() + exc.retry_after + 1  # now() rounds down to whole seconds
             error, blocked = str(exc), exc.blocked
             if exc.uncertain:
                 # VK random_id is durable and idempotent. Telegram and MAX offer no
@@ -645,10 +698,26 @@ class SenlerService:
         except (ValueError, KeyError, TypeError):
             state, error = 'unknown', 'Не удалось подтвердить результат. Проверьте канал и диалог перед повторной отправкой.'
         with self.db() as conn:
-            conn.execute('UPDATE senler_outbox SET status=?,external_id=?,error=?,due_at=?,sent_at=? WHERE id=?',
-                         (state, external_id, error, now() + delay, now() if state == 'sent' else None, job['id']))
-            if delay:
-                conn.execute("UPDATE senler_outbox SET due_at=MAX(due_at,?) WHERE channel_id=? AND status='pending'", (now() + delay, channel['id']))
+            if throttled:
+                conn.execute("""UPDATE senler_channels SET vk_retry_at=MAX(vk_retry_at,?),
+                    vk_slow_until=MAX(vk_slow_until,?) WHERE id=?""", (throttled, throttled + 120, channel['id']))
+            due = now() + delay
+            if state == 'pending' and vk_campaign:
+                # Cancellation or opt-out may have happened while the row was
+                # 'sending', outside the normal cancellation of pending rows.
+                conn.execute("""UPDATE senler_outbox SET status=CASE
+                    WHEN EXISTS(SELECT 1 FROM senler_campaigns WHERE id=campaign_id AND status='cancelled')
+                      OR EXISTS(SELECT 1 FROM senler_subscribers WHERE id=subscriber_id AND status!='active')
+                    THEN 'cancelled' ELSE 'pending' END,
+                    due_at=MAX(?,(SELECT vk_retry_at FROM senler_channels WHERE id=channel_id)),
+                    attempts=attempts-?,claimed_at=NULL,error=? WHERE id=?""",
+                    (due, int(not delay), error or job['error'], job['id']))
+            else:
+                conn.execute('UPDATE senler_outbox SET status=?,external_id=?,error=?,due_at=?,sent_at=? WHERE id=?',
+                             (state, external_id, error, due, now() if state == 'sent' else None, job['id']))
+            if delay or throttled:
+                conn.execute("UPDATE senler_outbox SET due_at=MAX(due_at,?) WHERE channel_id=? AND status='pending'",
+                             (max(due, throttled), channel['id']))
             if blocked:
                 self.stop_subscriber(conn, sub['id'], 'blocked')
             if state == 'sent':
@@ -678,10 +747,11 @@ class SenlerService:
         stamps them as asked up front — so even a failed VK call moves the queue along."""
         with self.db() as conn:
             rows = conn.execute('''SELECT s.id,s.channel_id,s.external_user_id FROM senler_subscribers s
-                JOIN senler_channels c ON c.id=s.channel_id WHERE c.kind='vk' AND c.status='connected' AND s.id IN (
+                JOIN senler_channels c ON c.id=s.channel_id WHERE c.kind='vk' AND c.status='connected'
+                AND c.vk_retry_at<=? AND s.id IN (
                     SELECT o.subscriber_id FROM senler_outbox o WHERE o.status='sent' AND o.read_at IS NULL
                     AND o.external_id!='' AND o.sent_at>?)
-                ORDER BY COALESCE(s.reads_checked_at,0),s.id LIMIT ?''', (now() - 7 * 86400, self.READ_POLL_PEERS)).fetchall()
+                ORDER BY COALESCE(s.reads_checked_at,0),s.id LIMIT ?''', (now(), now() - 7 * 86400, self.READ_POLL_PEERS)).fetchall()
             if not rows:
                 return
             conn.executemany('UPDATE senler_subscribers SET reads_checked_at=? WHERE id=?', [(now(), r['id']) for r in rows])
@@ -695,9 +765,21 @@ class SenlerService:
             except ValueError:
                 continue
             for i in range(0, len(peers), 100):
+                # Spread background traffic instead of bursting up to ten
+                # read checks on top of the campaign requests.
+                if i:
+                    time.sleep(0.5)
+                    with self.db() as conn:
+                        if conn.execute('SELECT 1 FROM senler_channels WHERE id=? AND vk_retry_at>?',
+                                        (channel_id, now())).fetchone():
+                            break
                 try:
                     data = api.vk('messages.getConversationsById', peer_ids=','.join(peers[i:i + 100]))
-                except (DeliveryError, AttributeError):
+                except DeliveryError as exc:
+                    if exc.retry_after:
+                        break
+                    continue
+                except AttributeError:
                     continue
                 items = (data or {}).get('items') or []
                 with self.db() as conn:
@@ -726,8 +808,9 @@ class SenlerService:
         with self.db() as conn:
             rows = [dict(r) for r in conn.execute('''SELECT s.id,s.channel_id,s.external_user_id FROM senler_subscribers s
                 JOIN senler_channels c ON c.id=s.channel_id WHERE c.kind IN ('vk','telegram') AND c.status='connected'
+                AND c.vk_retry_at<=?
                 AND (s.name='' OR NOT EXISTS(SELECT 1 FROM senler_avatars a WHERE a.subscriber_id=s.id AND a.checked_at>?))
-                ORDER BY s.id LIMIT 60''', (now() - 30 * 86400,)).fetchall()]
+                ORDER BY s.id LIMIT 60''', (now(), now() - 30 * 86400)).fetchall()]
             if not rows:
                 return
             channel_ids = {r['channel_id'] for r in rows}
@@ -804,7 +887,26 @@ class SenlerService:
                     self.api(channel, reuse_connection=True).acknowledge(json.loads(event['body_json']))
                 except (DeliveryError, ValueError):
                     pass
+        # Drain all in-flight jobs before releasing the scheduler's process lock.
+        with ThreadPoolExecutor(max_workers=self.VK_WORKERS, thread_name_prefix='senler-vk') as pool:
+            self._send_queue(deadline, pool)
+        with self.db() as conn:
+            conn.execute("""UPDATE senler_campaigns SET status='completed',finished_at=? WHERE status='running'
+                AND NOT EXISTS(SELECT 1 FROM senler_outbox o WHERE o.campaign_id=senler_campaigns.id AND o.status IN ('pending','sending'))""", (now(),))
+            conn.execute('DELETE FROM senler_imports WHERE created_at<?', (now() - 86400,))
+            conn.execute('DELETE FROM senler_events WHERE processed_at IS NOT NULL AND created_at<?', (now() - 30 * 86400,))
+
+    def _send_queue(self, deadline, pool):
+        active = set()
+        campaign_id = None
         while time.monotonic() < deadline:
+            if active:
+                done, active = wait(active, timeout=None if len(active) >= self.VK_WORKERS else 0,
+                                    return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+                if time.monotonic() >= deadline:
+                    break
             with self.db() as conn:
                 # Drain incoming events, including opt-outs, before resuming sends.
                 if conn.execute('SELECT 1 FROM senler_events WHERE processed_at IS NULL LIMIT 1').fetchone():
@@ -818,22 +920,30 @@ class SenlerService:
                 job = conn.execute('''SELECT o.*,c.kind AS channel_kind FROM senler_outbox o JOIN senler_channels c ON c.id=o.channel_id
                     LEFT JOIN senler_campaigns p ON p.id=o.campaign_id LEFT JOIN senler_runs r ON r.id=o.run_id
                     LEFT JOIN senler_bots b ON b.id=r.bot_id
-                    WHERE o.status='pending' AND o.due_at<=? AND c.status='connected'
+                    WHERE o.status='pending' AND o.due_at<=? AND c.status='connected' AND c.vk_retry_at<=?
                     AND (p.id IS NULL OR p.status='running') AND (r.id IS NULL OR (b.status='active' AND r.status='waiting_send'))
-                    ORDER BY CASE WHEN o.kind='campaign' THEN 1 ELSE 0 END,o.id LIMIT 1''', (now(),)).fetchone()
-                if job:
-                    conn.execute("UPDATE senler_outbox SET status='sending',claimed_at=?,attempts=attempts+1 WHERE id=? AND status='pending'", (now(), job['id']))
+                    ORDER BY CASE WHEN o.kind='campaign' THEN 1 ELSE 0 END,o.id LIMIT 1''', (now(), now())).fetchone()
+                parallel = job and job['channel_kind'] == 'vk' and job['kind'] == 'campaign'
+                # Keep campaigns ordered and never overlap bot/operator jobs.
+                drain = bool(active) and (not parallel or job['campaign_id'] != campaign_id)
+                if job and not drain:
+                    claimed = conn.execute("""UPDATE senler_outbox SET status='sending',claimed_at=?,attempts=attempts+1
+                        WHERE id=? AND status='pending' AND due_at<=?""", (now(), job['id'], now()))
+                    if not claimed.rowcount:
+                        continue
                     job = dict(job)
                     job['attempts'] += 1
-            if job:
+            if drain:
+                for future in active:
+                    future.result()
+                active.clear()
+            elif parallel:
+                campaign_id = job['campaign_id']
+                active.add(pool.submit(self._delivery, job))
+            elif job:
                 self._delivery(job)
-                # VK's community token tolerates a faster pace (20 req/s cap, two calls per
-                # send) than the conservative shared default kept for Telegram/MAX.
                 time.sleep(0.2 if job['channel_kind'] == 'vk' else 0.6)
             elif not runs:
                 break
-        with self.db() as conn:
-            conn.execute("""UPDATE senler_campaigns SET status='completed',finished_at=? WHERE status='running'
-                AND NOT EXISTS(SELECT 1 FROM senler_outbox o WHERE o.campaign_id=senler_campaigns.id AND o.status IN ('pending','sending'))""", (now(),))
-            conn.execute('DELETE FROM senler_imports WHERE created_at<?', (now() - 86400,))
-            conn.execute('DELETE FROM senler_events WHERE processed_at IS NOT NULL AND created_at<?', (now() - 30 * 86400,))
+        for future in active:
+            future.result()

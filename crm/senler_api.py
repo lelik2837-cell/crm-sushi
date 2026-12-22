@@ -200,6 +200,7 @@ class BotAPI:
         self.kind = channel['kind']
         self.token = token
         self.requester = requester
+        self.before_vk_request = None
 
     def _request(self, method, url, sending=False, timeout=(5, 15), **kwargs):
         # Never interpolate request exceptions: Telegram URLs contain the credential.
@@ -226,19 +227,22 @@ class BotAPI:
         try:
             data = response.json()
         except ValueError:
-            raise DeliveryError('Сервис вернул неожиданный ответ.', uncertain=sending)
+            data = None
+        if response.status_code == 429 and not isinstance(data, dict):
+            data = {}
         if not isinstance(data, dict):
             raise DeliveryError('Сервис вернул неожиданный ответ.', uncertain=sending)
         error = data.get('error')
         vk_code = error.get('error_code', 0) if isinstance(error, dict) else 0
         code = vk_code or data.get('error_code', 0) or response.status_code
         if response.status_code == 429 or code in (6, 9, 29, 429):
-            delay = data.get('parameters', {}).get('retry_after') or response.headers.get('Retry-After') or 60
+            delay = (data.get('parameters') or {}).get('retry_after') or response.headers.get('Retry-After') or 60
             try:
                 delay = max(1, min(3600, int(delay)))
             except (TypeError, ValueError):
                 delay = 60
-            raise DeliveryError('Лимит сервиса: отправка продолжится автоматически.', retry_after=delay)
+            raise DeliveryError('Лимит сервиса: отправка продолжится автоматически.', retry_after=delay,
+                                api_code=429 if response.status_code == 429 else code)
         if response.status_code >= 500:
             raise DeliveryError('Временная ошибка сервиса.', uncertain=sending, retry_after=30 if not sending else 0)
         if self.kind == 'telegram' and code == 409:
@@ -255,6 +259,8 @@ class BotAPI:
         return data
 
     def vk(self, method, **params):
+        if self.before_vk_request:
+            self.before_vk_request()
         return self._request('POST', 'https://api.vk.com/method/' + method,
                              sending=method == 'messages.send',
                              data=dict(params, access_token=self.token, v=self.VK_VERSION)).get('response')
