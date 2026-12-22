@@ -34,10 +34,12 @@ class PreordersReportTests(unittest.TestCase):
             conn.executemany('''INSERT INTO orders_report
                 (order_number, branch_raw, branch_id, received_at, delivery_at, amount, order_type, promised_minutes)
                 VALUES (?, 'raw', ?, ?, ?, ?, ?, ?)''', [
-                ('1', cls.a, '2026-12-20 12:30:00', '2026-12-22 00:00:00', 150.25, 'Доставка такси', None),
-                ('2', cls.b, '2026-12-22 00:02:00', '2026-12-22 00:59:59', 320, 'Общий - самовывоз', 0),
+                ('1', cls.a, '2026-12-20 12:30:00', '2026-12-22 10:00:00', 150.25, 'Доставка такси', None),
+                ('2', cls.b, '2026-12-22 00:02:00', '2026-12-22 10:59:59', 320, 'Общий - самовывоз', 0),
                 ('3', cls.a, '2026-12-22 23:02:00', '2026-12-22 23:59:59', 490, 'Доставка', 57),
                 ('4', cls.b, '2026-12-22 18:00:00', '2026-12-23 00:00:00', 500, 'Доставка', None),
+                ('6', cls.a, '2026-12-22 09:10:00', '2026-12-22 09:59:59', 999, 'Доставка', None),
+                ('7', cls.a, '2026-12-22 00:00:00', '2026-12-22 00:00:00', 999, 'Доставка', None),
                 ('5', None, '2026-12-22 10:00:00', '2026-12-22 16:00:00', 250, 'Доставка', None),
             ])
             conn.commit()
@@ -63,16 +65,30 @@ class PreordersReportTests(unittest.TestCase):
         report = self.report(branch_ids=[self.a, self.b, self.b, self.c])
         self.assertIn('href="/reports/preorders"', report['html'])
         self.assertEqual(report['time_by'], 'delivery')
-        self.assertEqual(len(report['hours']), 24)
-        self.assertEqual(report['hours'][0]['count'], 2)
-        self.assertEqual(report['hours'][0]['amount'], 470.25)
+        self.assertEqual(list(report['hours']), list(range(10, 24)))
+        self.assertEqual(report['hours'][10]['count'], 2)
+        self.assertEqual(report['hours'][10]['amount'], 470.25)
         self.assertEqual(report['hours'][23]['count'], 1)
         total = report['total']
         self.assertEqual((total['count'], total['amount']), (3, 960.25))
         self.assertEqual(total['branches'][self.a], dict(count=2, amount=640.25))
         self.assertEqual(total['branches'][self.b], dict(count=1, amount=320))
         self.assertEqual(total['branches'][self.c]['count'], 0)
-        self.assertEqual(sum(h['count'] for h in report['hours']), total['count'])
+        self.assertEqual(sum(h['count'] for h in report['hours'].values()), total['count'])
+
+    def test_graph_metric_and_peaks(self):
+        report = self.report(branch_ids=[self.a, self.b, self.c])
+        self.assertEqual(report['metric'], 'amount')
+        self.assertEqual(report['peak_hour'], 23)
+        self.assertEqual(report['total']['delivery_amount'], 640.25)
+        self.assertEqual(report['total']['pickup_amount'], 320)
+        self.assertEqual(report['html'].count('po-chart po-mini'), 3)
+        self.assertEqual(report['html'].count('class="sn-subscriber-bar-col"'), 4 * 14)
+        self.assertNotIn('09:00', report['html'])
+        counts = self.report(metric='count', branch_ids=[self.a, self.b])
+        self.assertEqual(counts['peak_hour'], 10)
+        self.assertIn('Пик в 10:00 · 2 заказа', counts['html'])
+        self.assertNotIn('po-chart po-mini', self.report(branch_ids=self.a)['html'])
 
     def test_receipt_date_and_type_filters(self):
         report = self.report(branch_ids=[self.a, self.b], time_by='received', type='delivery')

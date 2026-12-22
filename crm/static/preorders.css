@@ -69,8 +69,29 @@
     .po-only { font-size: 11px; }
     .po-report .sn-stat { padding: 13px; }
     .po-report .sn-stat strong { font-size: clamp(16px, 4.6vw, 23px); }
-    .po-chart .sn-subscriber-bar-col:not(:nth-child(3n+1)) > span { display: none; }
+    .po-chart .sn-subscriber-bar-col > span { font-size: 9px; }
     .po-chart .sn-subscriber-bar-col > small { font-size: 9px; }
-    .po-chart .sn-subscriber-bar-col > small.po-long { writing-mode: vertical-rl; transform: rotate(180deg); min-height: max-content; }
+
     .po-table-heading { padding: 17px; }
+}
+
+.po-switch { display: flex; padding: 4px; border: 1px solid var(--sn-line); background: white; border-radius: 12px; }
+.po-switch .btn { color: #646a7b; }
+.po-switch .btn-check:checked + .btn { background: #fbeef1; color: #b1324a; border-color: transparent; }
+.po-branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 14px; margin-bottom: 18px; }
+.po-mini { padding: 16px 16px 36px; margin: 0; }
+.po-mini .sn-panel-title h3 { font-size: 14px; margin: 0; }
+.po-mini b { font-size: 13px; color: #b1324a; }
+.po-mini .sn-subscriber-chart { height: 115px; padding-top: 14px; }
+.po-mini .sn-subscriber-bar { max-width: 19px; }
+.po-mini .sn-subscriber-bar-col > small { font-size: 10px; }
+.po-mini.po-money .sn-subscriber-bar-col > small { display: none; }
+@media (max-width: 880px) {
+    .po-money:not(.po-mini) .sn-subscriber-bar-col > small {
+        writing-mode: vertical-rl;
+        transform: rotate(180deg);
+        min-height: max-content;
+        font-size: 10px;
+    }
+    .po-money:not(.po-mini) .sn-subscriber-chart { padding-top: 52px; height: 205px; }
 }

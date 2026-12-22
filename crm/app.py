@@ -19736,25 +19736,27 @@ def _preorders_stats(conn, day, time_by, order_type, preorder_only, branches, in
         SELECT branch_id, CAST(substr({column}, 12, 2) AS INTEGER) AS hour,
                COUNT(*) AS count, SUM(COALESCE(amount, 0)) AS amount,
                COUNT(CASE WHEN {delivery} THEN 1 END) AS delivery,
-               COUNT(CASE WHEN {pickup} THEN 1 END) AS pickup
+               COUNT(CASE WHEN {pickup} THEN 1 END) AS pickup,
+               SUM(CASE WHEN {delivery} THEN COALESCE(amount, 0) ELSE 0 END) AS delivery_amount,
+               SUM(CASE WHEN {pickup} THEN COALESCE(amount, 0) ELSE 0 END) AS pickup_amount
         FROM orders_report INDEXED BY {date_index}
         WHERE {' AND '.join(where)}
         GROUP BY branch_id, hour
-    """, [day, day, *ids]).fetchall()
+    """, [day + ' 10:00:00', day, *ids]).fetchall()
 
     columns = list(branches)
     if any(row['branch_id'] is None for row in rows):
         columns.append({'id': None, 'name': 'Без привязки к филиалу'})
 
     def empty_row():
-        return dict(count=0, amount=0, delivery=0, pickup=0,
+        return dict(count=0, amount=0, delivery=0, pickup=0, delivery_amount=0, pickup_amount=0,
                     branches={b['id']: dict(count=0, amount=0) for b in columns})
 
-    hours = [empty_row() for _ in range(24)]
+    hours = {hour: empty_row() for hour in range(10, 24)}
     total = empty_row()
     for row in rows:
         for result in (hours[row['hour']], total):
-            for key in ('count', 'amount', 'delivery', 'pickup'):
+            for key in ('count', 'amount', 'delivery', 'pickup', 'delivery_amount', 'pickup_amount'):
                 result[key] += row[key]
             cell = result['branches'][row['branch_id']]
             cell['count'] += row['count']
@@ -19798,7 +19800,12 @@ def preorders_report():
         columns, hours, total = _preorders_stats(
             conn, day, time_by, order_type, preorder_only, selected, all_default)
 
+    metric = 'count' if request.args.get('metric') == 'count' else 'amount'
+    peak_hour = max(hours, key=lambda h: hours[h][metric])
+    # Общая шкала мини-графиков позволяет сравнивать филиалы по высоте столбцов.
+    branch_max = max((cell[metric] for row in hours.values() for cell in row['branches'].values()), default=0)
     return render_template('preorders_report.html', day=day, time_by=time_by, order_type=order_type,
+                           metric=metric, peak_hour=peak_hour, branch_max=branch_max,
                            preorder_only=preorder_only, branches=branches, branch_groups=groups,
                            selected_ids=[str(b['id']) for b in selected] if requested else [],
                            columns=columns, hours=hours, total=total)

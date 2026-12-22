@@ -9,7 +9,14 @@
         <div>
             <div class="sn-eyebrow">ОТЧЁТЫ / ЗАКАЗЫ</div>
             <h1>Предзаказы</h1>
-            <p>Заказы по часам и филиалам на {{ day|date_ru_short }}</p>
+            <p>Заказы по часам и филиалам на {{ day|date_ru_short }} · 10:00–24:00</p>
+        </div>
+        <div class="po-switch" role="group" aria-label="Показатель отчёта">
+            {% for key, label in [('amount', 'Выручка'), ('count', 'Заказы')] %}
+            <input type="radio" class="btn-check" name="metric" id="po-{{ key }}" value="{{ key }}"
+                   form="po-filters" {% if metric == key %}checked{% endif %}>
+            <label class="btn" for="po-{{ key }}">{{ label }}</label>
+            {% endfor %}
         </div>
     </header>
     <form class="sn-panel po-filters" id="po-filters" method="get">
@@ -50,68 +57,90 @@
     {% if not columns %}
     <div class="sn-panel sn-empty">Нет доступных филиалов в выборке. Проверьте выбор филиалов и права доступа.</div>
     {% else %}
+    {% set revenue = metric == 'amount' %}
+    {% macro value(n) -%}
+        {{ (n|money_cents ~ ' ₽') if revenue else n }}
+    {%- endmacro %}
     <div class="sn-stats">
-        {% for title, value, icon in [
-            ('Всего заказов', total.count, 'receipt'),
-            ('Сумма заказов', (total.amount|money_cents) ~ ' ₽', 'wallet2'),
-            ('Доставка', total.delivery, 'truck'),
-            ('Самовывоз', total.pickup, 'bag-check')] %}
+        {% for title, number, icon in [
+            ('Выручка' if revenue else 'Всего заказов', value(total[metric]), 'wallet2' if revenue else 'receipt'),
+            ('Доставка', value(total.delivery_amount if revenue else total.delivery), 'truck'),
+            ('Самовывоз', value(total.pickup_amount if revenue else total.pickup), 'bag-check'),
+            ('Всего заказов' if revenue else 'Выручка', total.count if revenue else total.amount|money_cents ~ ' ₽', 'receipt' if revenue else 'wallet2')] %}
         <div class="sn-stat">
             <div class="sn-stat-label">{{ title }}<i class="bi bi-{{ icon }}"></i></div>
-            <strong>{{ value }}</strong>
+            <strong>{{ number }}</strong>
         </div>
         {% endfor %}
     </div>
     {% if total.count %}
-    {% set peak = hours|max(attribute='count') %}
-    <div class="sn-panel po-chart">
-        <div class="sn-panel-title">
-            <div>
-                <h3>Заказы по часам</h3>
-                <p>{{ 'Плановое время доставки или выдачи' if time_by == 'delivery' else 'Время приёма заказа' }} ·
-                    {{ columns[0].name if columns|length == 1 else 'Все выбранные филиалы' }}</p>
-            </div>
-            <span class="po-peak">Пик в {{ '%02d'|format(hours.index(peak)) }}:00 · {{ peak.count }} {{ peak.count|plural_ru('заказ', 'заказа', 'заказов') }}</span>
-        </div>
+    {% macro bars(maximum, branch=none) %}
         <div class="sn-subscriber-chart">
-            {% for row in hours %}
-            {% set hour = '%02d'|format(loop.index0) %}
-            <div class="sn-subscriber-bar-col" title="{{ hour }}:00–{{ hour }}:59 · {{ row.count }} {{ row.count|plural_ru('заказ', 'заказа', 'заказов') }} · {{ row.amount|money_cents }} ₽">
-                {% if row.count %}
-                <small{% if row.count >= 100 %} class="po-long"{% endif %}>{{ row.count }}</small>
-                <div class="sn-subscriber-bar" style="height:{{ 88 * row.count / peak.count }}%"></div>
+            {% for hour, row in hours.items() %}
+            {% set cell = row.branches[branch.id] if branch else row %}
+            {% set n = cell[metric] %}
+            <div class="sn-subscriber-bar-col" title="{{ hour }}:00–{{ hour }}:59 · {{ cell.count }} {{ cell.count|plural_ru('заказ', 'заказа', 'заказов') }} · {{ cell.amount|money_cents }} ₽">
+                {% if n > 0 %}
+                <small>{{ n|money if revenue else n }}</small>
+                <div class="sn-subscriber-bar" style="height:{{ 85 * n / maximum }}%"></div>
                 {% endif %}
                 <span>{{ hour }}</span>
             </div>
             {% endfor %}
         </div>
+    {% endmacro %}
+    {% set peak = hours[peak_hour][metric] %}
+    <div class="sn-panel po-chart {{ 'po-money' if revenue }}">
+        <div class="sn-panel-title">
+            <div>
+                <h3>{{ 'Выручка по часам, ₽' if revenue else 'Заказы по часам' }}</h3>
+                <p>{{ 'Плановое время доставки или выдачи' if time_by == 'delivery' else 'Время приёма заказа' }} ·
+                    {{ columns[0].name if columns|length == 1 else 'Все выбранные филиалы' }}</p>
+            </div>
+            {% if peak > 0 %}
+            <span class="po-peak">Пик в {{ peak_hour }}:00 · {{ value(peak) }}{% if not revenue %} {{ peak|plural_ru('заказ', 'заказа', 'заказов') }}{% endif %}</span>
+            {% endif %}
+        </div>
+        {{ bars(peak) }}
     </div>
+    {% if columns|length > 1 %}
+    <div class="po-branches">
+        {% for branch in columns %}
+        {% set summary = total.branches[branch.id] %}
+        <section class="sn-panel po-chart po-mini {{ 'po-money' if revenue }}">
+            <div class="sn-panel-title">
+                <h3>{{ branch.name }}</h3>
+                <b>{{ value(summary[metric]) }}{% if not revenue %} {{ summary.count|plural_ru('заказ', 'заказа', 'заказов') }}{% endif %}</b>
+            </div>
+            {{ bars(branch_max, branch) }}
+        </section>
+        {% endfor %}
+    </div>
+    {% endif %}
 
     {% macro cells(row) %}
-        <td class="po-total">{{ row.count }}</td>
-        <td class="po-total">{{ row.amount|money_cents }} ₽</td>
+        <td class="po-total">{{ value(row[metric]) }}</td>
         {% if columns|length > 1 %}
             {% for branch in columns %}
-            {% set cell = row.branches[branch.id] %}
-            <td>{% if cell.count %}{{ cell.count }} <small>{{ cell.amount|money_cents }} ₽</small>{% else %}<span class="sn-muted">0</span>{% endif %}</td>
+            <td>{{ value(row.branches[branch.id][metric]) }}</td>
             {% endfor %}
         {% else %}
-            <td>{{ row.delivery }}</td>
-            <td>{{ row.pickup }}</td>
+            <td>{{ value(row.delivery_amount if revenue else row.delivery) }}</td>
+            <td>{{ value(row.pickup_amount if revenue else row.pickup) }}</td>
         {% endif %}
     {% endmacro %}
     <div class="sn-panel flush">
         <div class="sn-panel-title po-table-heading">
             <div>
                 <h3>{{ 'По филиалам' if columns|length > 1 else columns[0].name }}</h3>
-                <p>Количество и сумма заказов. Часы без заказов скрыты.</p>
+                <p>{{ 'Выручка' if revenue else 'Количество заказов' }} с 10:00 до 24:00. Часы без заказов скрыты.</p>
             </div>
         </div>
         <div class="sn-table-scroll">
             <table class="sn-table">
                 <thead>
                     <tr>
-                        <th scope="col">Час</th><th scope="col">Заказов</th><th scope="col">Сумма</th>
+                        <th scope="col">Час</th><th scope="col">Всего</th>
                         {% if columns|length > 1 %}
                             {% for branch in columns %}<th scope="col">{{ branch.name }}</th>{% endfor %}
                         {% else %}
@@ -120,10 +149,10 @@
                     </tr>
                 </thead>
                 <tbody>
-                    <tr class="po-day-total"><th scope="row">За день</th>{{ cells(total) }}</tr>
-                    {% for row in hours %}
+                    <tr class="po-day-total"><th scope="row">Итого</th>{{ cells(total) }}</tr>
+                    {% for hour, row in hours.items() %}
                     {% if row.count %}
-                    <tr><th scope="row">{{ '%02d'|format(loop.index0) }}:00</th>{{ cells(row) }}</tr>
+                    <tr><th scope="row">{{ hour }}:00</th>{{ cells(row) }}</tr>
                     {% endif %}
                     {% endfor %}
                 </tbody>
@@ -144,6 +173,9 @@
 <script>
 (() => {
     const form = document.getElementById('po-filters');
+    document.querySelectorAll('.po-switch input').forEach(input => {
+        input.addEventListener('change', () => form.requestSubmit());
+    });
     const day = form.elements.date;
     const picker = window.flatpickr && flatpickr(day, {
         altInput: true, altFormat: 'd.m.Y', dateFormat: 'Y-m-d', disableMobile: true
