@@ -152,6 +152,7 @@ MENU_ITEMS = [
     ('order_source_dashboard', 'Источник заказов',        'dash',     True),
     ('shifts_archive',        'Смены',                    'reports',  True),
     ('reports_shifts',        'Выручка',                  'reports',  True),
+    ('preorders_report',      'Предзаказы',               'reports',  True),
     ('reports_salary',        'Зарплаты',                 'reports',  True),
     ('rfm_analysis',          'RFM анализ',               'reports',  True),
     ('expenses_report',       'Другие расходы',           'reports',  True),
@@ -19707,6 +19708,100 @@ def delete_uniform_issuance(issuance_id):
         conn.commit()
     flash('Выдача отменена, форма вернулась на склад.', 'success')
     return redirect(url_for('uniform_page', tab=tab, group_id=group_id))
+
+
+def _preorders_stats(conn, day, time_by, order_type, preorder_only, branches, include_unassigned):
+    """Один набор почасовых данных для графика, итогов и столбцов филиалов."""
+    # При фильтре по филиалам SQLite иначе может перечитывать их историю за все годы.
+    if time_by == 'received':
+        column, date_index = 'received_at', 'idx_orders_report_received'
+    else:
+        column, date_index = 'delivery_at', 'idx_orders_report_delivery'
+    delivery = "order_type LIKE 'Доставка%'"
+    pickup = "order_type = 'Общий - самовывоз'"
+    ids = [b['id'] for b in branches]
+    scope = f"branch_id IN ({','.join('?' * len(ids))})" if ids else '0'
+    if include_unassigned:
+        scope = f'({scope} OR branch_id IS NULL)'
+    where = [f"{column} >= ? AND {column} < date(?, '+1 day')", scope]
+    if order_type == 'delivery':
+        where.append(delivery)
+    elif order_type == 'pickup':
+        where.append(pickup)
+    if preorder_only:
+        # Тот же признак «Предварит.», что в отчёте по заказам.
+        where.extend([f'({delivery} OR {pickup})', '(promised_minutes IS NULL OR promised_minutes = 0)'])
+
+    rows = conn.execute(f"""
+        SELECT branch_id, CAST(substr({column}, 12, 2) AS INTEGER) AS hour,
+               COUNT(*) AS count, SUM(COALESCE(amount, 0)) AS amount,
+               COUNT(CASE WHEN {delivery} THEN 1 END) AS delivery,
+               COUNT(CASE WHEN {pickup} THEN 1 END) AS pickup
+        FROM orders_report INDEXED BY {date_index}
+        WHERE {' AND '.join(where)}
+        GROUP BY branch_id, hour
+    """, [day, day, *ids]).fetchall()
+
+    columns = list(branches)
+    if any(row['branch_id'] is None for row in rows):
+        columns.append({'id': None, 'name': 'Без привязки к филиалу'})
+
+    def empty_row():
+        return dict(count=0, amount=0, delivery=0, pickup=0,
+                    branches={b['id']: dict(count=0, amount=0) for b in columns})
+
+    hours = [empty_row() for _ in range(24)]
+    total = empty_row()
+    for row in rows:
+        for result in (hours[row['hour']], total):
+            for key in ('count', 'amount', 'delivery', 'pickup'):
+                result[key] += row[key]
+            cell = result['branches'][row['branch_id']]
+            cell['count'] += row['count']
+            cell['amount'] += row['amount']
+    return columns, hours, total
+
+
+@app.route('/reports/preorders')
+@login_required
+@menu_permission_required('preorders_report')
+def preorders_report():
+    try:
+        day = date.fromisoformat(request.args.get('date', date.today().isoformat())).isoformat()
+    except ValueError:
+        day = date.today().isoformat()
+        flash('Некорректная дата. Показаны заказы на сегодня.', 'warning')
+    time_by = 'received' if request.args.get('time_by') == 'received' else 'delivery'
+    order_type = request.args.get('type', 'all')
+    if order_type not in ('delivery', 'pickup'):
+        order_type = 'all'
+    preorder_only = request.args.get('preorder') == '1'
+    requested = set(request.args.getlist('branch_ids'))
+    own = set(get_effective_branch_ids('preorders_report') or [])
+    can_pick = can_pick_other_branches('preorders_report')
+    with get_db() as conn:
+        branches = conn.execute('SELECT id, name FROM branches WHERE is_active=1 ORDER BY name').fetchall()
+        if not can_pick:
+            branches = [b for b in branches if str(b['id']) in own]
+        allowed = {b['id'] for b in branches}
+        groups = []
+        for group in get_branch_groups(conn):
+            ids = [bid for bid in group['branch_ids'] if bid in allowed]
+            if ids:
+                groups.append(dict(name=group['name'], branch_ids=ids))
+        if branches:
+            # Пустой выбор у владельца возвращает полный отчёт, включая заказы без привязки.
+            groups.insert(0, dict(name='Все филиалы', branch_ids=[] if session['role'] == 'owner' else sorted(allowed)))
+
+        all_default = session['role'] == 'owner' and not requested
+        selected = [b for b in branches if all_default or str(b['id']) in (requested or own)]
+        columns, hours, total = _preorders_stats(
+            conn, day, time_by, order_type, preorder_only, selected, all_default)
+
+    return render_template('preorders_report.html', day=day, time_by=time_by, order_type=order_type,
+                           preorder_only=preorder_only, branches=branches, branch_groups=groups,
+                           selected_ids=[str(b['id']) for b in selected] if requested else [],
+                           columns=columns, hours=hours, total=total)
 
 
 @app.route('/orders-report')

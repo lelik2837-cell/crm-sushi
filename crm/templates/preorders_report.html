@@ -1,0 +1,174 @@
+{% extends 'base.html' %}
+{% block title %}Предзаказы — CRM PAPA{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='senler.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='senler-overview.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='preorders.css') }}">
+<section class="sn-app po-report">
+    <header class="sn-header">
+        <div>
+            <div class="sn-eyebrow">ОТЧЁТЫ / ЗАКАЗЫ</div>
+            <h1>Предзаказы</h1>
+            <p>Заказы по часам и филиалам на {{ day|date_ru_short }}</p>
+        </div>
+    </header>
+    <form class="sn-panel po-filters" id="po-filters" method="get">
+        <div>
+            <label for="po-day">Дата</label>
+            <div class="po-date">
+                <button type="button" class="btn btn-light" data-step="-1" aria-label="Предыдущий день"><i class="bi bi-chevron-left"></i></button>
+                <input class="form-control" type="date" name="date" id="po-day" value="{{ day }}" required>
+                <button type="button" class="btn btn-light" data-step="1" aria-label="Следующий день"><i class="bi bi-chevron-right"></i></button>
+            </div>
+        </div>
+        <label>Группировка
+            <select class="form-select" name="time_by">
+                <option value="delivery" {% if time_by == 'delivery' %}selected{% endif %}>По времени доставки</option>
+                <option value="received" {% if time_by == 'received' %}selected{% endif %}>По времени приёма</option>
+            </select>
+        </label>
+        <div>
+            <label for="po-branch-btn">Филиалы</label>
+            {% with bs_id='po-branch', bs_empty_label='Все филиалы' if session.role == 'owner' else 'Свои филиалы' %}
+                {% include '_branch_selector.html' %}
+            {% endwith %}
+        </div>
+        <label>Тип заказа
+            <select class="form-select" name="type">
+                {% for key, title in [('all', 'Все заказы'), ('delivery', 'Доставка'), ('pickup', 'Самовывоз')] %}
+                <option value="{{ key }}" {% if order_type == key %}selected{% endif %}>{{ title }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label class="po-only" title="Заказы на конкретное время, как в графе «Предварит.» отчёта по заказам">
+            <input type="checkbox" name="preorder" value="1" {% if preorder_only %}checked{% endif %}>
+            Только предзаказы
+        </label>
+        <button class="btn btn-primary" type="submit">Показать</button>
+    </form>
+
+    {% if not columns %}
+    <div class="sn-panel sn-empty">Нет доступных филиалов в выборке. Проверьте выбор филиалов и права доступа.</div>
+    {% else %}
+    <div class="sn-stats">
+        {% for title, value, icon in [
+            ('Всего заказов', total.count, 'receipt'),
+            ('Сумма заказов', (total.amount|money_cents) ~ ' ₽', 'wallet2'),
+            ('Доставка', total.delivery, 'truck'),
+            ('Самовывоз', total.pickup, 'bag-check')] %}
+        <div class="sn-stat">
+            <div class="sn-stat-label">{{ title }}<i class="bi bi-{{ icon }}"></i></div>
+            <strong>{{ value }}</strong>
+        </div>
+        {% endfor %}
+    </div>
+    {% if total.count %}
+    {% set peak = hours|max(attribute='count') %}
+    <div class="sn-panel po-chart">
+        <div class="sn-panel-title">
+            <div>
+                <h3>Заказы по часам</h3>
+                <p>{{ 'Плановое время доставки или выдачи' if time_by == 'delivery' else 'Время приёма заказа' }} ·
+                    {{ columns[0].name if columns|length == 1 else 'Все выбранные филиалы' }}</p>
+            </div>
+            <span class="po-peak">Пик в {{ '%02d'|format(hours.index(peak)) }}:00 · {{ peak.count }} {{ peak.count|plural_ru('заказ', 'заказа', 'заказов') }}</span>
+        </div>
+        <div class="sn-subscriber-chart">
+            {% for row in hours %}
+            {% set hour = '%02d'|format(loop.index0) %}
+            <div class="sn-subscriber-bar-col" title="{{ hour }}:00–{{ hour }}:59 · {{ row.count }} {{ row.count|plural_ru('заказ', 'заказа', 'заказов') }} · {{ row.amount|money_cents }} ₽">
+                {% if row.count %}
+                <small{% if row.count >= 100 %} class="po-long"{% endif %}>{{ row.count }}</small>
+                <div class="sn-subscriber-bar" style="height:{{ 88 * row.count / peak.count }}%"></div>
+                {% endif %}
+                <span>{{ hour }}</span>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+
+    {% macro cells(row) %}
+        <td class="po-total">{{ row.count }}</td>
+        <td class="po-total">{{ row.amount|money_cents }} ₽</td>
+        {% if columns|length > 1 %}
+            {% for branch in columns %}
+            {% set cell = row.branches[branch.id] %}
+            <td>{% if cell.count %}{{ cell.count }} <small>{{ cell.amount|money_cents }} ₽</small>{% else %}<span class="sn-muted">0</span>{% endif %}</td>
+            {% endfor %}
+        {% else %}
+            <td>{{ row.delivery }}</td>
+            <td>{{ row.pickup }}</td>
+        {% endif %}
+    {% endmacro %}
+    <div class="sn-panel flush">
+        <div class="sn-panel-title po-table-heading">
+            <div>
+                <h3>{{ 'По филиалам' if columns|length > 1 else columns[0].name }}</h3>
+                <p>Количество и сумма заказов. Часы без заказов скрыты.</p>
+            </div>
+        </div>
+        <div class="sn-table-scroll">
+            <table class="sn-table">
+                <thead>
+                    <tr>
+                        <th scope="col">Час</th><th scope="col">Заказов</th><th scope="col">Сумма</th>
+                        {% if columns|length > 1 %}
+                            {% for branch in columns %}<th scope="col">{{ branch.name }}</th>{% endfor %}
+                        {% else %}
+                            <th scope="col">Доставка</th><th scope="col">Самовывоз</th>
+                        {% endif %}
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr class="po-day-total"><th scope="row">За день</th>{{ cells(total) }}</tr>
+                    {% for row in hours %}
+                    {% if row.count %}
+                    <tr><th scope="row">{{ '%02d'|format(loop.index0) }}:00</th>{{ cells(row) }}</tr>
+                    {% endif %}
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% else %}
+    <div class="sn-panel sn-empty">
+        <i class="bi bi-calendar2-x"></i>
+        <h3>На {{ day|date_ru_short }} заказов по выбранным условиям нет</h3>
+        <p>Выберите другую дату, филиал или тип заказа.</p>
+    </div>
+    {% endif %}
+    {% endif %}
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+    const form = document.getElementById('po-filters');
+    const day = form.elements.date;
+    const picker = window.flatpickr && flatpickr(day, {
+        altInput: true, altFormat: 'd.m.Y', dateFormat: 'Y-m-d', disableMobile: true
+    });
+    if (picker) picker.altInput.setAttribute('aria-label', 'Дата');
+    form.querySelectorAll('[data-step]').forEach(button => {
+        button.addEventListener('click', () => {
+            const step = Number(button.dataset.step);
+            if (picker) {
+                const next = new Date(picker.selectedDates[0]);
+                next.setDate(next.getDate() + step);
+                picker.setDate(next);
+            } else {
+                day.stepUp(step);
+            }
+            form.requestSubmit();
+        });
+    });
+    const key = 'preorders-scroll';
+    form.addEventListener('submit', () => sessionStorage.setItem(key, window.scrollY));
+    const scroll = sessionStorage.getItem(key);
+    if (scroll !== null) {
+        sessionStorage.removeItem(key);
+        window.scrollTo(0, Number(scroll));
+    }
+})();
+</script>
+{% endblock %}
