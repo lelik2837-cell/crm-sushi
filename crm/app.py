@@ -3929,6 +3929,26 @@ def api_revenue_months():
     return jsonify({'ok': True, 'total': sum(x['revenue'] for x in months_list), 'months': months_list})
 
 
+def _lfl_today_fallback(conn, today, bids):
+    """Только недостающая выручка за сегодня. Смены и ручной ввод уже входят в LFL."""
+    scope = f"AND branch_id IN ({','.join('?' * len(bids))})" if bids else ''
+    day = today.isoformat()
+    rows = conn.execute(f'''
+        SELECT branch_id, SUM(amount) AS revenue
+        FROM orders_report INDEXED BY idx_orders_report_delivery
+        WHERE delivery_at >= ? AND delivery_at < date(?, '+1 day')
+          AND branch_id IS NOT NULL {scope}
+          AND branch_id NOT IN (
+              SELECT s.branch_id FROM shifts s LEFT JOIN shift_revenue r ON r.shift_id=s.id
+              WHERE s.date=? AND (s.status='closed' OR r.total_revenue > 0)
+              UNION
+              SELECT branch_id FROM revenue_manual WHERE date=? AND amount > 0
+          )
+        GROUP BY branch_id
+    ''', [day, day, *bids, day, day])
+    return {r['branch_id']: r['revenue'] for r in rows if r['revenue']}
+
+
 @app.route('/api/lfl')
 @login_required
 @menu_permission_required('lfl_dashboard')
@@ -3939,6 +3959,8 @@ def api_lfl():
     raw_bids = request.args.get('branch_ids', '')
     bids = [int(x) for x in raw_bids.split(',') if x.strip().isdigit()]
     bids = [int(b) for b in get_effective_branch_ids('lfl_dashboard', [str(b) for b in bids]) or []]
+    if not bids and session.get('role') != 'owner':
+        return jsonify({'ok': True, 'months': []})
     bf   = f"AND s.branch_id IN ({','.join('?'*len(bids))})" if bids else ''
     if metric == 'orders':
         agg = 'COALESCE(SUM(r.delivery_orders),0) + COALESCE(SUM(r.pickup_orders),0)'
@@ -3947,6 +3969,9 @@ def api_lfl():
     month_labels = ['', 'Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн',
                     'Июл', 'Авг', 'Сен', 'Окт', 'Ноя', 'Дек']
     with get_db() as conn:
+        # Единый снимок на случай сохранения смены между запросами.
+        conn.execute('BEGIN')
+        fallback = _lfl_today_fallback(conn, today, bids) if metric == 'revenue' else {}
         shift_where = f"WHERE s.branch_id IN ({','.join('?'*len(bids))})" if bids else ''
         manual_where = f"WHERE branch_id IN ({','.join('?'*len(bids))})" if bids else ''
         min_shift = conn.execute(
@@ -3956,6 +3981,8 @@ def api_lfl():
             f'SELECT MIN(date) FROM revenue_manual {manual_where}', bids
         ).fetchone()[0]
         candidates = [x for x in [min_shift, min_manual] if x]
+        if fallback:
+            candidates.append(today.isoformat())
         if candidates:
             earliest = min(candidates)
             start = date.fromisoformat(earliest[:10])
@@ -3994,6 +4021,8 @@ def api_lfl():
             ).fetchone()[0] or 0
             if metric == 'revenue':
                 val_this += _manual_rev_total(conn, d_from_this, d_to_this, bids or None)
+                if is_current:
+                    val_this += sum(fallback.values())
             val_last = conn.execute(
                 f'SELECT {agg} FROM shifts s JOIN shift_revenue r ON r.shift_id=s.id WHERE s.date BETWEEN ? AND ? {bf}',
                 [d_from_last, d_to_last] + bids
@@ -4036,18 +4065,21 @@ def api_lfl_branches():
         agg = 'COALESCE(SUM(r.total_revenue),0)'
 
     with get_db() as conn:
+        # Единый снимок на случай сохранения смены между запросами.
+        conn.execute('BEGIN')
         branches = conn.execute(
             'SELECT id, name, abbr FROM branches WHERE is_active=1 ORDER BY id'
         ).fetchall()
         _requested = [b for b in request.args.getlist('branch_ids') if b.isdigit()]
         _allowed = get_effective_branch_ids('lfl_dashboard', _requested)
-        if _allowed:
+        if _allowed or session.get('role') != 'owner':
             _allowed_set = {int(x) for x in _allowed}
             branches = [b for b in branches if b['id'] in _allowed_set]
         all_bids = [b['id'] for b in branches]
         if not all_bids:
             return jsonify({'ok': True, 'branches': [], 'month_label': ''})
 
+        fallback = _lfl_today_fallback(conn, today, all_bids) if metric == 'revenue' else {}
         # Находим последний месяц, где есть хоть какие-то данные (по всем филиалам суммарно)
         bf_all = f"AND s.branch_id IN ({','.join('?'*len(all_bids))})"
         earliest_shift = conn.execute(
@@ -4059,6 +4091,8 @@ def api_lfl_branches():
             all_bids
         ).fetchone()[0]
         candidates = [x for x in [earliest_shift, earliest_manual] if x]
+        if fallback:
+            candidates.append(today.isoformat())
         if not candidates:
             return jsonify({'ok': True, 'branches': [], 'month_label': ''})
 
@@ -4078,6 +4112,8 @@ def api_lfl_branches():
             ).fetchone()[0] or 0
             if metric == 'revenue':
                 total_this += _manual_rev_total(conn, d_from, d_to, all_bids)
+                if is_cur:
+                    total_this += sum(fallback.values())
             if total_this > 0:
                 last_month = (y, m, is_cur, d_from, d_to, days_l)
             m += 1
@@ -4106,6 +4142,8 @@ def api_lfl_branches():
             ).fetchone()[0] or 0
             if metric == 'revenue':
                 this_ += _manual_rev_total(conn, d_from_this, d_to_this, [bid])
+                if is_cur:
+                    this_ += fallback.get(bid, 0)
             last_ = conn.execute(
                 f'SELECT {agg} FROM shifts s JOIN shift_revenue r ON r.shift_id=s.id WHERE s.date BETWEEN ? AND ? {bf1}',
                 [d_from_last, d_to_last, bid]
