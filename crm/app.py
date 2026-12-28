@@ -4,6 +4,7 @@ import calendar
 import csv
 import hashlib
 import io
+import math
 import operator as _op
 import os
 import re
@@ -10076,18 +10077,39 @@ def reports():
 @login_required
 @menu_permission_required('reports_shifts')
 def save_revenue_plan():
-    data = request.get_json(force=True)
-    branch_id = int(data.get('branch_id', 0))
-    d = str(data.get('date', ''))
-    amount = float(data.get('amount', 0) or 0)
-    if not re.match(r'^\d{4}-\d{2}-\d{2}$', d) or branch_id <= 0:
-        return jsonify({'ok': False, 'error': 'bad params'}), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not str(data.get('branch_id')).isdigit():
+        return jsonify(ok=False, error='Укажите филиал.'), 400
+    # Поддерживаем и прежний запрос для одной ячейки.
+    items = data.get('items', [data])
+    if not isinstance(items, list) or not items:
+        return jsonify(ok=False, error='Нет сумм для сохранения.'), 400
+    rows = []
+    dates = set()
+    try:
+        branch_id = int(data['branch_id'])
+        if not 0 < branch_id < 2**63:
+            raise ValueError
+        for item in items:
+            day = item['date']
+            if date.fromisoformat(day).isoformat() != day or day in dates:
+                raise ValueError
+            amount = float(item['amount'])
+            if isinstance(item['amount'], bool) or not math.isfinite(amount) or amount < 0:
+                raise ValueError
+            dates.add(day)
+            rows.append((branch_id, day, amount))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return jsonify(ok=False, error='Проверьте даты и суммы плана.'), 400
+    if str(branch_id) not in get_effective_branch_ids('reports_shifts', [str(branch_id)]):
+        return jsonify(ok=False, error='Нет доступа к филиалу.'), 403
     with get_db() as conn:
-        conn.execute(
+        if not conn.execute('SELECT 1 FROM branches WHERE id=? AND is_active=1', (branch_id,)).fetchone():
+            return jsonify(ok=False, error='Филиал недоступен.'), 400
+        conn.executemany(
             'INSERT OR REPLACE INTO revenue_plan (branch_id, date, amount, updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP)',
-            (branch_id, d, amount)
+            rows
         )
-        conn.commit()
     return jsonify({'ok': True})
 
 

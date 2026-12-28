@@ -131,7 +131,7 @@
             <div class="d-flex gap-2 align-items-center">
                 <input type="number" id="auto-plan-input" class="form-control form-control-sm"
                        placeholder="Введите план, ₽" style="max-width:180px;">
-                <button class="btn btn-sm btn-success" onclick="autoDistributePlan()">
+                <button id="auto-plan-button" class="btn btn-sm btn-success" onclick="autoDistributePlan()">
                     <i class="bi bi-magic"></i> Авто
                 </button>
                 <span id="auto-plan-status" class="small text-muted"></span>
@@ -147,6 +147,11 @@
 {%- macro dev_text(amt, pct, has_plan, has_act) -%}
 {%- if has_plan and has_act -%}{%- if amt >= 0 -%}+{%- endif -%}{{ '{:,.0f}'.format(amt).replace(',', ' ') }} ({%- if pct > 0 -%}+{%- endif -%}{{ pct }}%){%- else -%}—{%- endif -%}
 {%- endmacro -%}
+<div class="small text-muted mb-2">
+    Чтобы вставить план по дням, нажмите на ячейку «План» и вставьте один столбец сумм (Ctrl+V или ⌘V).
+    Пустые строки оставят прежние суммы.
+    <span id="plan-save-status" role="status" class="text-success"></span>
+</div>
 <div class="card mb-4">
     <div class="card-body p-0">
         <div class="table-responsive">
@@ -176,22 +181,18 @@
                         {% set _hdamt = _hcol.act - _hcol.plan %}
                         <th colspan="3" class="text-center" style="min-width:220px;background:{{ _bg1 }};font-size:14px;font-weight:700;">
                             {{ b.name }}
-                            {% if _hcol.plan > 0 and _hcol.act > 0 %}
-                            <span style="font-size:12px;font-weight:500;color:{{ dev_color(_hpct, true, true) }};">
-                                &nbsp;{{ dev_text(_hdamt, _hpct, true, true) }}
+                            <span id="col-dev-header-{{ b.id }}" style="font-size:12px;font-weight:500;color:{{ dev_color(_hpct, true, true) }};">
+                                {% if _hcol.plan > 0 and _hcol.act > 0 %}&nbsp;{{ dev_text(_hdamt, _hpct, true, true) }}{% endif %}
                             </span>
-                            {% endif %}
                         </th>
                         {% endfor %}
                         {% set _gtpct = (((rev_total_actual - rev_total_plan) / rev_total_plan * 100) | round(0) | int) if rev_total_plan > 0 else 0 %}
                         {% set _gtdamt = rev_total_actual - rev_total_plan %}
                         <th colspan="3" class="text-center" style="min-width:220px;background:{{ _BG_TOTAL_H }};font-size:14px;font-weight:700;">
                             Итого
-                            {% if rev_total_plan > 0 and rev_total_actual > 0 %}
-                            <span style="font-size:12px;font-weight:500;color:{{ dev_color(_gtpct, true, true) }};">
-                                &nbsp;{{ dev_text(_gtdamt, _gtpct, true, true) }}
+                            <span id="grand-dev-header" style="font-size:12px;font-weight:500;color:{{ dev_color(_gtpct, true, true) }};">
+                                {% if rev_total_plan > 0 and rev_total_actual > 0 %}&nbsp;{{ dev_text(_gtdamt, _gtpct, true, true) }}{% endif %}
                             </span>
-                            {% endif %}
                         </th>
                     </tr>
                     {# Строка 2: под-заголовки колонок #}
@@ -226,7 +227,7 @@
                     {% set _dpct = (((cell.actual - cell.plan) / cell.plan * 100) | round(0) | int) if cell.plan > 0 else 0 %}
                     {% set _damt = cell.actual - cell.plan %}
                     <td class="text-end" id="act-{{ d }}-{{ b.id }}"
-                        data-act="{{ cell.actual | int }}"
+                        data-act="{{ cell.actual }}"
                         style="background:{{ _cbg }};color:{% if cell.actual > 0 %}#1d4ed8{% else %}#adb5bd{% endif %}">
                         {% if cell.actual > 0 %}{{ '{:,.0f}'.format(cell.actual).replace(',', ' ') }}{% else %}—{% endif %}
                     </td>
@@ -234,16 +235,16 @@
                         id="plan-{{ d }}-{{ b.id }}"
                         data-branch="{{ b.id }}"
                         data-date="{{ d }}"
-                        data-val="{{ cell.plan | int }}"
+                        data-val="{{ cell.plan }}"
                         onclick="editPlanCell(this)"
-                        title="Нажмите для редактирования"
+                        title="Нажмите, чтобы ввести сумму или вставить столбец плана"
                         style="cursor:pointer;background:#f0fdf4;{% if cell.plan > 0 %}color:#198754;{% else %}color:#adb5bd;{% endif %}">
                         {% if cell.plan > 0 %}{{ '{:,.0f}'.format(cell.plan).replace(',', ' ') }}{% else %}—{% endif %}
                     </td>
                     <td class="text-end"
                         id="dev-{{ d }}-{{ b.id }}"
-                        data-act="{{ cell.actual | int }}"
-                        data-plan="{{ cell.plan | int }}"
+                        data-act="{{ cell.actual }}"
+                        data-plan="{{ cell.plan }}"
                         style="background:{{ _cbg }};font-size:12px;color:{{ dev_color(_dpct, cell.plan > 0, cell.actual > 0) }};">
                         {{ dev_text(_damt, _dpct, cell.plan > 0, cell.actual > 0) }}
                     </td>
@@ -843,9 +844,9 @@ function _devText(act, plan) {
     return (diff >= 0 ? '+' : '') + Math.round(diff).toLocaleString('ru-RU') + ' (' + (pct >= 0 ? '+' : '') + pct + '%)';
 }
 
-function _renderDev(el, act, plan) {
+function _renderDev(el, act, plan, hideEmpty = false) {
     if (!el) return;
-    el.textContent = _devText(act, plan);
+    el.textContent = hideEmpty && (act <= 0 || plan <= 0) ? '' : _devText(act, plan);
     el.style.color = _devColor(act, plan);
 }
 
@@ -920,36 +921,109 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 });
 
+function parsePlanColumn(text, startDate) {
+    if (text.includes('\t')) throw new Error('Скопируйте только один столбец плана.');
+    const start = REV_DATES.indexOf(startDate);
+    const lines = text.trimEnd().split(/\r\n?|\n/);
+    if (start < 0 || start + lines.length > REV_DATES.length) {
+        throw new Error('Столбец не помещается в выбранный период. Выберите более раннюю дату или расширьте период.');
+    }
+    const items = [];
+    lines.forEach(function(line, index) {
+        if (!line.trim()) return;
+        const value = line.trim().replace(/\s*(?:₽|руб\.?)$/i, '');
+        if (!/^(?:\d+|\d{1,3}(?:\s\d{3})+)(?:[.,]\d{1,2})?$/.test(value)) {
+            throw new Error('Проверьте сумму в строке ' + (index + 1) + ' скопированного столбца.');
+        }
+        const amount = Number(value.replace(/\s/g, '').replace(',', '.'));
+        if (!Number.isFinite(amount)) throw new Error('Слишком большая сумма в строке ' + (index + 1) + '.');
+        items.push({date: REV_DATES[start + index], amount});
+    });
+    if (!items.length) throw new Error('В столбце нет сумм.');
+    return items;
+}
+
+let autoPlanPending = false;
+
 function editPlanCell(td) {
-    if (td.querySelector('input')) return;
-    var cur = parseFloat(td.dataset.val) || 0;
-    var inp = document.createElement('input');
+    if (autoPlanPending || td.dataset.saving || td.querySelector('input')) return;
+    const cur = Number(td.dataset.val);
+    const inp = document.createElement('input');
     inp.type = 'number';
     inp.value = cur || '';
     inp.placeholder = '0';
     inp.style.cssText = 'width:100%;border:none;background:#fffde7;text-align:right;font-size:13px;outline:none;padding:2px 4px;';
-    td.innerHTML = '';
-    td.appendChild(inp);
+    td.replaceChildren(inp);
     inp.focus();
     inp.select();
-    inp.addEventListener('blur', function() { commitPlanCell(td, inp); });
+
+    function closeEditor() {
+        inp.removeEventListener('blur', commit);
+        renderPlanCell(td, cur);
+    }
+    function commit() {
+        const amount = Number(inp.value);
+        closeEditor();
+        if (inp.validity.badInput || !Number.isFinite(amount) || amount < 0) {
+            alert('Введите неотрицательную сумму плана.');
+        } else if (amount !== cur) {
+            savePlanCells(td.dataset.branch, [{date: td.dataset.date, amount}]);
+        }
+    }
+    inp.addEventListener('blur', commit);
     inp.addEventListener('keydown', function(e) {
         if (e.key === 'Enter') inp.blur();
-        if (e.key === 'Escape') { td.dataset.val = td.dataset.val; renderPlanCell(td, parseFloat(td.dataset.val)||0); }
+        if (e.key === 'Escape') closeEditor();
+    });
+    inp.addEventListener('paste', function(e) {
+        e.preventDefault();
+        closeEditor();
+        try {
+            const items = parsePlanColumn(e.clipboardData.getData('text/plain'), td.dataset.date);
+            savePlanCells(td.dataset.branch, items);
+        } catch (err) {
+            alert(err.message);
+        }
     });
 }
 
-function commitPlanCell(td, inp) {
-    var amount = parseFloat(inp.value) || 0;
-    var branchId = parseInt(td.dataset.branch);
-    var date     = td.dataset.date;
-    td.dataset.val = amount;
-    renderPlanCell(td, amount);
-    fetch('/reports/revenue-plan/save', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({branch_id: branchId, date: date, amount: amount})
-    }).then(function() { updatePivotTotals(); });
+async function savePlanCells(branchId, items) {
+    const cells = items.map(item => document.getElementById('plan-' + item.date + '-' + branchId));
+    if (cells.some(cell => cell.dataset.saving)) {
+        alert('Дождитесь сохранения предыдущих сумм и повторите вставку.');
+        return;
+    }
+    const status = document.getElementById('plan-save-status');
+    const autoButton = document.getElementById('auto-plan-button');
+    autoButton.disabled = true;
+    status.textContent = 'Сохранение…';
+    cells.forEach(cell => { cell.dataset.saving = '1'; });
+    try {
+        const response = await fetch('/reports/revenue-plan/save', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({branch_id: Number(branchId), items})
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) {
+            alert(result.error || 'Не удалось сохранить план.');
+            status.textContent = '';
+            return;
+        }
+        cells.forEach(function(cell, index) {
+            cell.dataset.val = items[index].amount;
+            renderPlanCell(cell, items[index].amount);
+        });
+        updatePivotTotals();
+        status.textContent = 'План сохранён.';
+    } catch (err) {
+        status.textContent = '';
+        alert('Не удалось подтвердить сохранение плана. Обновите отчёт и проверьте суммы.');
+    } finally {
+        cells.forEach(cell => { delete cell.dataset.saving; });
+        autoButton.disabled = !!document.querySelector('.plan-cell[data-saving]');
+        if (autoButton.disabled) status.textContent = 'Сохранение…';
+    }
 }
 
 function renderPlanCell(td, amount) {
@@ -978,6 +1052,7 @@ function updatePivotTotals() {
         if (ca) ca.textContent = _fmt(colAct);
         if (cp) cp.textContent = _fmt(colPlan);
         _renderDev(document.getElementById('col-dev-' + bid), colAct, colPlan);
+        _renderDev(document.getElementById('col-dev-header-' + bid), colAct, colPlan, true);
         grandAct  += colAct;
         grandPlan += colPlan;
     });
@@ -1005,6 +1080,8 @@ function updatePivotTotals() {
     if (gp) gp.textContent = _fmt(grandPlan);
     _renderDev(document.getElementById('grand-dev-total'), grandAct, grandPlan);
 
+    _renderDev(document.getElementById('grand-dev-header'), grandAct, grandPlan, true);
+
     // summary cards
     var gac = document.getElementById('grand-actual-card');
     var gpc = document.getElementById('grand-plan-card');
@@ -1012,7 +1089,7 @@ function updatePivotTotals() {
     if (gac) gac.textContent = _fmt(grandAct) + ' ₽';
     if (gpc) gpc.textContent = _fmt(grandPlan) + ' ₽';
     if (gpc2) {
-        var pct = grandPlan > 0 ? Math.round((grandAct - grandPlan) / grandPlan * 100) : 0;
+        var pct = grandPlan > 0 ? Math.round((grandAct - grandPlan) / grandPlan * 1000) / 10 : 0;
         gpc2.textContent = (pct >= 0 ? '+' : '') + pct + '%';
         gpc2.parentElement.style.borderLeftColor = pct >= 0 ? '#198754' : '#dc3545';
     }
@@ -1021,6 +1098,9 @@ function updatePivotTotals() {
 function autoDistributePlan() {
     var total = parseFloat(document.getElementById('auto-plan-input').value);
     if (!total || total <= 0) { alert('Введите общий план за период'); return; }
+    autoPlanPending = true;
+    document.getElementById('auto-plan-button').disabled = true;
+    document.getElementById('plan-save-status').textContent = '';
     var status = document.getElementById('auto-plan-status');
     if (status) status.textContent = 'Загрузка...';
 
@@ -1051,7 +1131,11 @@ function autoDistributePlan() {
         if (status) status.textContent = 'Готово ✓';
         setTimeout(function() { if (status) status.textContent = ''; }, 3000);
     })
-    .catch(function() { if (status) status.textContent = 'Ошибка'; });
+    .catch(function() { if (status) status.textContent = 'Ошибка'; })
+    .finally(function() {
+        autoPlanPending = false;
+        document.getElementById('auto-plan-button').disabled = false;
+    });
 }
 
 </script>
