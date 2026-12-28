@@ -1,6 +1,7 @@
 {% extends 'base.html' %}
 {% set active_tab = request.args.get('tab', 'categories') %}
 {% set tab_titles = {'categories': 'Категории расходов / доходов', 'bonuses': 'Премии', 'rates': 'Ставки сотрудников', 'api': 'Интеграции (1С, выручка)', 'roles': 'Роли и доступ', 'salary_payouts': 'Настройки выплат ежемесячной ЗП', 'dashboard': 'Дашборд'} %}
+{% set double_pay = active_tab == 'bonuses' and request.args.get('section') == 'double' %}
 {% block title %}Настройки — {{ tab_titles.get(active_tab, '') }}{% endblock %}
 {% block content %}
 
@@ -422,7 +423,14 @@
     </div>
 
     {% endif %}<!-- ══ BONUS RULES ══ -->
-    {% if active_tab == 'bonuses' %}<div>
+    {% if active_tab == 'bonuses' %}
+    <nav class="nav nav-tabs mb-4" aria-label="Виды премий">
+        <a class="nav-link {{ 'active' if not double_pay }}" href="{{ url_for('settings', tab='bonuses') }}">Премия от выручки</a>
+        <a class="nav-link {{ 'active' if double_pay }}" href="{{ url_for('settings', tab='bonuses', section='double') }}">Двойная оплата</a>
+    </nav>
+    {% if double_pay %}
+        {% include '_day_pay.html' %}
+    {% else %}<div>
         <div class="alert alert-info mb-4">
             <i class="bi bi-info-circle me-1"></i>
             <strong>Как работает:</strong> если ФОТ (базовая оплата) роли составляет <strong>меньше указанного %</strong>
@@ -561,6 +569,7 @@
         </div>
     </div>
 
+    {% endif %}
     {% endif %}<!-- ══ FORMULA VARS ══ -->
     {% if active_tab == 'vars' %}<div>
         <div class="card">
@@ -2052,6 +2061,7 @@
 
 </div>
 
+{% if active_tab == 'bonuses' and not double_pay %}
 <!-- Modal: редактировать правило премирования -->
 <div class="modal fade" id="editRuleModal" tabindex="-1">
     <div class="modal-dialog modal-dialog-centered">
@@ -2100,6 +2110,7 @@
     </div>
 </div>
 
+{% endif %}
 {% endblock %}
 
 {% block scripts %}
@@ -2146,7 +2157,7 @@ function initBranchPicker(prefix) {
     window._branchPickerUpdaters[prefix] = updateLabel;
     updateLabel();
 }
-{% if active_tab == 'bonuses' %}
+{% if active_tab == 'bonuses' and not double_pay %}
 initBranchPicker('addBonus');
 initBranchPicker('editBonus');
 {% endif %}

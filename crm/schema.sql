@@ -266,3 +266,25 @@ CREATE TABLE IF NOT EXISTS branch_raw_map (
     branch_raw TEXT PRIMARY KEY,
     branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE
 );
+
+-- Исходные ставки остаются в employee_shifts. Коэффициент действует на дату смены.
+CREATE TABLE IF NOT EXISTS day_pay_rules (
+    branch_id INTEGER NOT NULL REFERENCES branches(id),
+    date DATE NOT NULL,
+    role TEXT NOT NULL,
+    factor REAL NOT NULL CHECK (factor > 1),
+    multiply_km INTEGER NOT NULL DEFAULT 0 CHECK (multiply_km IN (0,1)),
+    multiply_orders INTEGER NOT NULL DEFAULT 0 CHECK (multiply_orders IN (0,1)),
+    PRIMARY KEY (branch_id, date, role)
+);
+
+-- Отдельно от начислений, чтобы не перезаписывать строки архива.
+CREATE TABLE IF NOT EXISTS closed_shift_pay_settings (
+    shift_id INTEGER PRIMARY KEY REFERENCES shifts(id) ON DELETE CASCADE,
+    day_rules TEXT NOT NULL,
+    bonus_hints TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS closed_staff_payment_modes (
+    staff_id INTEGER PRIMARY KEY REFERENCES employee_shifts(id) ON DELETE CASCADE,
+    pay_monthly INTEGER NOT NULL
+);

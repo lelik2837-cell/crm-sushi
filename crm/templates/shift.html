@@ -224,7 +224,7 @@
               <div style="position:relative; background:linear-gradient(135deg,#f0fdf4 0%,#bbf7d0 100%); border-radius:10px; padding:8px 10px; border-left:4px solid #22c55e;">
                 <div style="font-size:10px; color:#166534; font-weight:700; text-transform:uppercase; letter-spacing:.5px; margin-bottom:3px;">Утром в кассе</div>
                 <input id="morning-cash-input" class="rev-field money-field" data-field="morning_cash" type="text" inputmode="numeric" placeholder="0"
-                  value="{{ ((revenue.morning_cash if revenue and revenue.morning_cash else prev_actual_cash) or 0)|int }}"
+                  value="{{ ((revenue.morning_cash if revenue and (shift.status == 'closed' or revenue.morning_cash) else prev_actual_cash) or 0)|int }}"
                   {% if not can_edit or not is_owner %}disabled{% endif %}
                   style="font-size:13px; font-weight:800; color:#15803d; background:transparent; border:none; padding:0; width:100%; outline:none; line-height:1.3;">
                 {% if is_owner %}
@@ -641,6 +641,11 @@
 <!-- ══════════ RIGHT: СОТРУДНИКИ ══════════ -->
 <div class="col-right">
 
+  <div id="day-pay-info" class="s-card" style="display:none;padding:12px 16px;font-size:13px">
+    <strong>Коэффициенты на {{ shift.date | datefmt }}</strong>
+    <div id="day-pay-lines" style="color:#475569;margin-top:4px"></div>
+  </div>
+
   {# Макрос: повторяющаяся строка сотрудника кухни #}
   {% macro staff_row_tpl(s) %}
     {% set bv = (s.bonus_amount or 0) - (s.penalty_amount or 0) %}
@@ -648,14 +653,14 @@
     <div class="staff-row" data-id="{{ s.id }}" data-employee-id="{{ s.employee_id or '' }}"
       data-rate="{{ s.rate_snapshot }}" data-rate-km="{{ s.rate_per_km_snapshot }}" data-rate-ord="{{ s.rate_per_order_snapshot }}"
       data-name="{{ s.full_name_snapshot }}" data-role="{{ s.role_snapshot }}"
-      data-auto-bonus="{{ (s.auto_bonus or 0)|int }}">
+      data-auto-bonus="{{ (s.auto_bonus or 0)|int }}" data-base="{{ s.base_pay or 0 }}" data-total="{{ s.total_amount or 0 }}">
       <div class="field-input-sm sf-name" style="font-size:12px; padding:5px 8px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; height:28px; box-sizing:border-box; display:flex; align-items:center;">{{ s.full_name_snapshot }}</div>
       <input type="text" class="mini-input time-inp sf-start" value="{{ s.shift_start or '' }}" placeholder="--:--" maxlength="5" oninput="onTimeInput(this)" {% if not can_edit %}disabled{% endif %}>
       <input type="text" class="mini-input time-inp sf-end"   value="{{ s.shift_end   or '' }}" placeholder="--:--" maxlength="5" oninput="onTimeInput(this)" {% if not can_edit %}disabled{% endif %}>
       <div class="field-calc sf-hours">{{ s.hours_worked or 0 }} ч</div>
       {% if can_edit %}<div class="bonus-btns"><button class="bonus-btn-prem" onclick="toggleBonus(this,'prem')">Премия</button><button class="bonus-btn-fine" onclick="toggleBonus(this,'fine')">Штраф</button></div>{% else %}<div></div>{% endif %}
       <div class="field-calc sf-auto-bonus">{{ (s.auto_bonus or 0)|int if (s.auto_bonus or 0) > 0 else '—' }}</div>
-      <div class="field-calc sf-total">{{ (s.total_amount or 0)|int }} ₽</div>
+      <div class="field-calc sf-total">{{ (s.total_amount or 0)|money_cents }} ₽</div>
       {% if s.pay_monthly %}
       <div class="paid-select paid-monthly" title="ЗП выплачивается ежемесячно" style="font-size:10px;padding:0 4px;text-align:center;border-radius:6px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;display:flex;align-items:center;justify-content:center;white-space:nowrap;">Ежемес.</div>
       {% else %}
@@ -761,7 +766,7 @@
         <div class="courier-row" data-id="{{ s.id }}" data-employee-id="{{ s.employee_id or '' }}"
           data-rate="{{ s.rate_snapshot }}" data-rate-km="{{ s.rate_per_km_snapshot }}" data-rate-ord="{{ s.rate_per_order_snapshot }}"
           data-name="{{ s.full_name_snapshot }}" data-role="{{ s.role_snapshot }}"
-          data-auto-bonus="{{ (s.auto_bonus or 0)|int }}">
+          data-auto-bonus="{{ (s.auto_bonus or 0)|int }}" data-base="{{ s.base_pay or 0 }}" data-total="{{ s.total_amount or 0 }}">
           <div class="field-input-sm sf-name" style="font-size:12px; padding:5px 8px 5px 4px; font-weight:600; height:28px; box-sizing:border-box; display:flex; align-items:center; gap:5px;">
             <button type="button" class="route-toggle-btn" onclick="toggleRoutePanel(this)" title="Маршруты курьера">
               <i class="bi bi-chevron-down"></i>
@@ -776,7 +781,7 @@
           {% if can_edit %}
           <div class="bonus-btns"><button class="bonus-btn-prem" onclick="toggleBonus(this,'prem')">Премия</button><button class="bonus-btn-fine" onclick="toggleBonus(this,'fine')">Штраф</button></div>
           {% else %}<div></div>{% endif %}
-          <div class="field-calc sf-total">{{ (s.total_amount or 0)|int }} ₽</div>
+          <div class="field-calc sf-total">{{ (s.total_amount or 0)|money_cents }} ₽</div>
           {% if s.pay_monthly %}
           <div class="paid-select paid-monthly" title="ЗП выплачивается ежемесячно" style="font-size:10px;padding:0 4px;text-align:center;border-radius:6px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;display:flex;align-items:center;justify-content:center;white-space:nowrap;">Ежемес.</div>
           {% else %}
@@ -1011,9 +1016,27 @@ const CAN_EDIT = {{ 'true' if can_edit else 'false' }};
 const PAYOUT_ELIGIBLE = {{ payout_eligible | tojson }};
 let debtPayoutTotal = {{ debt_payout_total|default(0) }};
 const SHIFT_IS_CLOSED = {{ 'true' if shift.status == 'closed' else 'false' }};
+let archiveLocked = SHIFT_IS_CLOSED;
 const IS_OWNER = {{ 'true' if is_owner else 'false' }};
 const SHIFT_WEEKDAY = {{ shift_weekday }};  // 0=Пн, 4=Пт, 5=Сб
 const BONUS_RULES = {{ bonus_rules_list | tojson }};
+const DAY_PAY_RULES = new Map(Object.entries({{ pay_rules | tojson }}));
+const DAY_PAY_LABELS = {{ role_labels | tojson }};
+
+function showDayPay() {
+  const lines = document.getElementById('day-pay-lines');
+  lines.replaceChildren();
+  DAY_PAY_RULES.forEach((rule, role) => {
+    const parts = ['часы'];
+    if (rule.multiply_km) parts.push('километры');
+    if (rule.multiply_orders) parts.push('заказы');
+    const line = document.createElement('div');
+    line.textContent = (DAY_PAY_LABELS[role] || role) + ' ×' + String(rule.factor).replace('.', ',') + ' · ' + parts.join(', ');
+    lines.appendChild(line);
+  });
+  document.getElementById('day-pay-info').style.display = DAY_PAY_RULES.size ? 'block' : 'none';
+}
+showDayPay();
 const EXPENSE_CATS_GROUPS = {{ expense_cats_groups | tojson }};
 function getFirstCatCode() {
   if (!EXPENSE_CATS_GROUPS.length) return 'other';
@@ -1453,9 +1476,15 @@ function getRoutePanel(row) {
 }
 
 function calcStaffTotal(row) {
-  const rate    = parseFloat(row.dataset.rate    || 0);
-  const rateKm  = parseFloat(row.dataset.rateKm  || 10);
-  const rateOrd = parseFloat(row.dataset.rateOrd || 100);
+  // В архиве показываем сохранённые суммы, в том числе для старых и импортированных смен.
+  if (archiveLocked) {
+    return {base: Number(row.dataset.base), total: Number(row.dataset.total),
+            autoBonus: Number(row.dataset.autoBonus)};
+  }
+  const rule = DAY_PAY_RULES.get(row.dataset.role);
+  const rate    = Number(row.dataset.rate) * (rule?.factor ?? 1);
+  const rateKm  = Number(row.dataset.rateKm) * (rule?.multiply_km ? rule.factor : 1);
+  const rateOrd = Number(row.dataset.rateOrd) * (rule?.multiply_orders ? rule.factor : 1);
   const start   = row.querySelector('.sf-start')?.value || '';
   const end     = row.querySelector('.sf-end')?.value || '';
 
@@ -1498,7 +1527,10 @@ function calcStaffTotal(row) {
     manualPenalty = bPrem ? 0 : bAmt;
   }
 
-  const total   = base + autoBonus + manualBonus - manualPenalty;
+  // Повторяем округление Python round() на сервере, в том числе при ровно 50 копейках.
+  const amount = base + manualBonus + autoBonus - manualPenalty;
+  const lower = Math.floor(amount);
+  const total = amount - lower === 0.5 && lower % 2 === 0 ? lower : Math.round(amount);
   const abEl    = row.querySelector('.sf-auto-bonus');
   const totalEl = row.querySelector('.sf-total');
   if (abEl) abEl.textContent = autoBonus > 0 ? autoBonus : '—';
@@ -1959,6 +1991,8 @@ function applyAutoBonuses(bonuses) {
   bonuses.forEach(b => {
     const row = document.querySelector(`.staff-row[data-id="${b.id}"], .courier-row[data-id="${b.id}"]`);
     if (!row) return;
+    if (b.pay_rule) DAY_PAY_RULES.set(row.dataset.role, b.pay_rule);
+    else DAY_PAY_RULES.delete(row.dataset.role);
     row.dataset.autoBonus = b.auto_bonus || 0;
     const ab = Math.round(b.auto_bonus || 0);
     const abEl = row.querySelector('.sf-auto-bonus');
@@ -1966,6 +2000,7 @@ function applyAutoBonuses(bonuses) {
     const totalEl = row.querySelector('.sf-total');
     if (totalEl) totalEl.textContent = Math.round(b.total_amount) + ' ₽';
   });
+  showDayPay();
   updateKassa();
 }
 
@@ -2531,6 +2566,7 @@ function lockClosedShift() {
 }
 
 function unlockShiftEdit() {
+  archiveLocked = false;
   document.querySelectorAll('[data-closed-lock]').forEach(el => {
     el.disabled = false;
     delete el.dataset.closedLock;

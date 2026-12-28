@@ -35,6 +35,7 @@ import sber_api
 # (most likely due to a circular import)" — прогреваем здесь же, заранее.
 import _strptime
 import messenger_api
+import day_pay
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, g, Response, abort, send_file
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -1884,6 +1885,12 @@ def init_db():
         # Feature: monthly salary flag
         if 'pay_monthly' not in _emp_cols2:
             conn.execute("ALTER TABLE employees ADD COLUMN pay_monthly INTEGER DEFAULT 0")
+
+        conn.execute('''CREATE INDEX IF NOT EXISTS idx_pay_monthly_on_date
+                        ON employee_pay_monthly_history(employee_id, role, effective_from, id)''')
+        if not conn.execute("SELECT 1 FROM api_settings WHERE key='archive_pay_modes_v1'").fetchone():
+            day_pay.freeze_payment_modes(conn)
+            conn.execute("INSERT OR IGNORE INTO api_settings(key,value) VALUES ('archive_pay_modes_v1','1')")
 
         # Feature: employee phone number
         if 'phone' not in _emp_cols2:
@@ -5683,6 +5690,27 @@ def open_shift():
     return redirect(url_for('shift_view', shift_id=shift_id))
 
 
+def _shift_bonus_hints(conn, branch_id):
+    bonus_rules_rows = conn.execute('''
+        SELECT br.role, br.threshold_pct, br.bonus_pct,
+               EXISTS(SELECT 1 FROM bonus_rule_branches x WHERE x.rule_id=br.id) AS is_specific
+        FROM bonus_rules br
+        WHERE br.is_active=1
+          AND (
+                NOT EXISTS(SELECT 1 FROM bonus_rule_branches x WHERE x.rule_id=br.id)
+                OR EXISTS(SELECT 1 FROM bonus_rule_branches x WHERE x.rule_id=br.id AND x.branch_id=?)
+              )
+        ORDER BY br.role, br.threshold_pct DESC, is_specific DESC
+    ''', (branch_id,)).fetchall()
+    # Deduplicate by role+threshold keeping branch-specific over global
+    _seen_br = {}
+    for r in bonus_rules_rows:
+        key = (r['role'], r['threshold_pct'])
+        if key not in _seen_br:
+            _seen_br[key] = {'role': r['role'], 'threshold_pct': float(r['threshold_pct']), 'bonus_pct': float(r['bonus_pct'])}
+    return list(_seen_br.values())
+
+
 @app.route('/shift/<int:shift_id>')
 @login_required
 def shift_view(shift_id):
@@ -5704,7 +5732,7 @@ def shift_view(shift_id):
         expenses = conn.execute('SELECT * FROM expenses WHERE shift_id=? ORDER BY id', (shift_id,)).fetchall()
         plus_entries = conn.execute('SELECT * FROM cash_plus_entries WHERE shift_id=? ORDER BY id', (shift_id,)).fetchall()
         staff_rows = conn.execute(
-            '''SELECT es.*,
+            '''SELECT es.*, frozen.pay_monthly AS frozen_monthly,
                       (CASE WHEN es.role_snapshot = e.role THEN COALESCE(e.pay_monthly, 0)
                             ELSE COALESCE(er.pay_monthly, 0) END) as pay_monthly_now,
                       CASE WHEN (
@@ -5716,6 +5744,7 @@ def shift_view(shift_id):
                         )
                       THEN 1 ELSE 0 END as pay_monthly_branch_ok
                FROM employee_shifts es
+               LEFT JOIN closed_staff_payment_modes frozen ON frozen.staff_id=es.id
                LEFT JOIN employees e ON e.id = es.employee_id
                LEFT JOIN employee_roles er ON er.employee_id = es.employee_id AND er.role = es.role_snapshot
                WHERE es.shift_id=? ORDER BY es.role_snapshot, es.full_name_snapshot''',
@@ -5737,7 +5766,9 @@ def shift_view(shift_id):
             if d['employee_id']:
                 # Режим оплаты — действовавший на дату этой смены, а не текущий
                 # (иначе переключение сегодня задним числом меняло бы вид уже прошедших смен).
-                if shift['import_batch_id']:
+                if d['frozen_monthly'] is not None:
+                    d['pay_monthly'] = d['frozen_monthly']
+                elif shift['import_batch_id']:
                     # Импортированные смены: показываем как обычно выплачено да/нет —
                     # бейдж «Ежемес.» тут не нужен, статус в файле уже окончательный,
                     # настройка сотрудника «ежемесячно» на импорт не влияет.
@@ -5859,24 +5890,12 @@ def shift_view(shift_id):
             (shift['branch_id'], shift['date'])
         ).fetchone()
         promokod = promokod_row['code'] if promokod_row else ''
-        bonus_rules_rows = conn.execute('''
-            SELECT br.role, br.threshold_pct, br.bonus_pct,
-                   EXISTS(SELECT 1 FROM bonus_rule_branches x WHERE x.rule_id=br.id) AS is_specific
-            FROM bonus_rules br
-            WHERE br.is_active=1
-              AND (
-                    NOT EXISTS(SELECT 1 FROM bonus_rule_branches x WHERE x.rule_id=br.id)
-                    OR EXISTS(SELECT 1 FROM bonus_rule_branches x WHERE x.rule_id=br.id AND x.branch_id=?)
-                  )
-            ORDER BY br.role, br.threshold_pct DESC, is_specific DESC
-        ''', (shift['branch_id'],)).fetchall()
-        # Deduplicate by role+threshold keeping branch-specific over global
-        _seen_br = {}
-        for r in bonus_rules_rows:
-            key = (r['role'], r['threshold_pct'])
-            if key not in _seen_br:
-                _seen_br[key] = {'role': r['role'], 'threshold_pct': float(r['threshold_pct']), 'bonus_pct': float(r['bonus_pct'])}
-        bonus_rules_list = list(_seen_br.values())
+        if shift['status'] == 'closed':
+            frozen = conn.execute('SELECT bonus_hints FROM closed_shift_pay_settings WHERE shift_id=?',
+                                  (shift_id,)).fetchone()
+            bonus_rules_list = _json_lib.loads(frozen[0]) if frozen else []
+        else:
+            bonus_rules_list = _shift_bonus_hints(conn, shift['branch_id'])
 
         # Задолженность по ЗП: сотрудники, доступные к выплате сегодня (по правилам
         # из настроек), плюс уже сделанные из этой смены выплаты (остаются в смене).
@@ -5918,7 +5937,7 @@ def shift_view(shift_id):
             shift_weekday=shift_weekday,
             prev_actual_cash=prev_actual_cash,
             promokod=promokod,
-            bonus_rules_list=bonus_rules_list,
+            bonus_rules_list=bonus_rules_list, pay_rules=day_pay.shift_rules(conn, shift_id),
             payout_eligible=payout_eligible,
             debt_payments=debt_payments,
             debt_payout_total=debt_payout_total,
@@ -6168,6 +6187,11 @@ def save_staff(shift_id):
     data = request.json or {}
     staff_id = data.get('id')
     with get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        shift = conn.execute('SELECT status, import_batch_id FROM shifts WHERE id=?', (shift_id,)).fetchone()
+        if not shift:
+            return jsonify(ok=False, error='Смена не найдена'), 404
+        pay_rules = day_pay.shift_rules(conn, shift_id)
         if staff_id:
             existing = conn.execute(
                 'SELECT * FROM employee_shifts WHERE id=? AND shift_id=?',
@@ -6185,13 +6209,15 @@ def save_staff(shift_id):
             bonus_amount   = _f(data, 'bonus_amount')   if has_bonus else float(existing['bonus_amount']  or 0)
             penalty_amount = _f(data, 'penalty_amount') if has_bonus else float(existing['penalty_amount'] or 0)
             bonus_comment  = data['bonus_comment']       if 'bonus_comment' in data else (existing['bonus_comment'] or '')
-            # Recompute total if base fields were sent; otherwise preserve base_pay and recompute from bonus
-            if 'base_pay' in data:
-                base_pay     = _f(data, 'base_pay')
-                total_amount = _f(data, 'total_amount')
+            # Считаем от исходных ставок, даже если лист смены открыли до смены коэффициента.
+            if shift['import_batch_id'] or (shift['status'] != 'open' and not pay_rules):
+                base_pay = _pickf('base_pay')
             else:
-                base_pay     = float(existing['base_pay'] or 0)
-                total_amount = base_pay + bonus_amount - penalty_amount + float(existing['auto_bonus'] or 0)
+                base_pay = day_pay.base_pay(
+                    pay_rules.get(_pick('role_snapshot')), _pickf('rate_snapshot'),
+                    _pickf('rate_per_km_snapshot'), _pickf('rate_per_order_snapshot'),
+                    _pickf('hours_worked'), _pickf('km'), _picki('orders'))
+            total_amount = round(base_pay + bonus_amount - penalty_amount + float(existing['auto_bonus'] or 0))
             is_paid_flag = (1 if data['is_paid'] else 0) if 'is_paid' in data else int(existing['is_paid'] or 0)
             # Keep paid_amount in sync with total_amount whenever employee is paid
             if is_paid_flag:
@@ -6250,7 +6276,7 @@ def save_staff(shift_id):
                 # был только в редком случае «правка без реального изменения» (ветка выше).
                 desc = f"{name} ({role_lbl}):\n" + desc
             log_action(conn, 'staff_update', desc, shift_id=shift_id, entity_id=staff_id)
-            auto_bonuses = calculate_bonuses(conn, shift_id)
+            auto_bonuses = calculate_bonuses(conn, shift_id, edited_staff_id=staff_id)
         else:
             emp_id = data.get('employee_id')
             role_snap = data.get('role_snapshot', '')
@@ -6286,6 +6312,8 @@ def save_staff(shift_id):
                         rate = float(emp['tmpl_rate'] or emp['rate'] or 0)
                         rate_km = float(emp['tmpl_km'] or emp['rate_per_km'] or 0)
                         rate_ord = float(emp['tmpl_ord'] or emp['rate_per_order'] or 0)
+            base_pay = day_pay.base_pay(pay_rules.get(role_snap), rate, rate_km, rate_ord,
+                                        _f(data, 'hours_worked'), _f(data, 'km'), _i(data, 'orders'))
             conn.execute('''
                 INSERT INTO employee_shifts
                 (shift_id, employee_id, full_name_snapshot, role_snapshot,
@@ -6301,7 +6329,7 @@ def save_staff(shift_id):
                 data.get('shift_start', ''), data.get('shift_end', ''), _f(data, 'hours_worked'),
                 _f(data, 'km'), _i(data, 'orders'),
                 _f(data, 'bonus_amount'), _f(data, 'penalty_amount'), data.get('bonus_comment', ''),
-                _f(data, 'base_pay'), _f(data, 'total_amount'),
+                base_pay, _f(data, 'total_amount'),
                 1 if data.get('is_paid') else 0, _f(data, 'paid_amount')
             ))
             staff_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
@@ -6310,7 +6338,7 @@ def save_staff(shift_id):
             log_action(conn, 'staff_add',
                 f"Добавлен сотрудник: {name} ({role_lbl})",
                 shift_id=shift_id, entity_id=staff_id)
-            auto_bonuses = calculate_bonuses(conn, shift_id)
+            auto_bonuses = calculate_bonuses(conn, shift_id, edited_staff_id=staff_id)
         conn.commit()
     return jsonify({'ok': True, 'id': staff_id, 'auto_bonuses': auto_bonuses})
 
@@ -6389,18 +6417,9 @@ def quick_add_courier(shift_id):
         ))
         staff_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
         log_action(conn, 'staff_add', f"Добавлен сотрудник: {full_name} (Курьер)", shift_id=shift_id, entity_id=staff_id)
-        calculate_bonuses(conn, shift_id)
+        calculate_bonuses(conn, shift_id, edited_staff_id=staff_id)
         conn.commit()
     return jsonify({'ok': True, 'id': staff_id, 'employee_id': emp_id})
-
-
-def _recalc_courier_base_pay(existing, km, orders):
-    """base_pay курьера по снапшот-тарифам строки + агрегированные км/заказы."""
-    hours    = float(existing['hours_worked'] or 0)
-    rate     = float(existing['rate_snapshot'] or 0)
-    rate_km  = float(existing['rate_per_km_snapshot'] or 0)
-    rate_ord = float(existing['rate_per_order_snapshot'] or 0)
-    return hours * rate + km * rate_km + orders * rate_ord
 
 
 @app.route('/shift/<int:shift_id>/staff/<int:staff_id>/route/add', methods=['POST'])
@@ -6430,10 +6449,10 @@ def add_courier_route(shift_id, staff_id):
         ).lastrowid
         new_km     = float(existing['km'] or 0) + km
         new_orders = int(existing['orders'] or 0) + 1
-        base_pay   = _recalc_courier_base_pay(existing, new_km, new_orders)
+        base_pay   = day_pay.row_pay(existing, day_pay.shift_rules(conn, shift_id), new_km, new_orders)
         conn.execute('UPDATE employee_shifts SET km=?, orders=?, base_pay=? WHERE id=?',
                      (new_km, new_orders, base_pay, staff_id))
-        auto_bonuses = calculate_bonuses(conn, shift_id)
+        auto_bonuses = calculate_bonuses(conn, shift_id, edited_staff_id=staff_id)
         total_row = conn.execute('SELECT total_amount FROM employee_shifts WHERE id=?', (staff_id,)).fetchone()
         role_lbl = ROLE_LABELS.get(existing['role_snapshot'], existing['role_snapshot'])
         log_action(conn, 'staff_update',
@@ -6471,10 +6490,10 @@ def update_courier_route(shift_id, staff_id, route_id):
                      (reason, new_km, comment, route_id))
         aggregate_km = float(existing['km'] or 0) + km_delta
         aggregate_orders = int(existing['orders'] or 0)  # число маршрутов не меняется
-        base_pay = _recalc_courier_base_pay(existing, aggregate_km, aggregate_orders)
+        base_pay = day_pay.row_pay(existing, day_pay.shift_rules(conn, shift_id), aggregate_km, aggregate_orders)
         conn.execute('UPDATE employee_shifts SET km=?, base_pay=? WHERE id=?',
                      (aggregate_km, base_pay, staff_id))
-        auto_bonuses = calculate_bonuses(conn, shift_id)
+        auto_bonuses = calculate_bonuses(conn, shift_id, edited_staff_id=staff_id)
         total_row = conn.execute('SELECT total_amount FROM employee_shifts WHERE id=?', (staff_id,)).fetchone()
         role_lbl = ROLE_LABELS.get(existing['role_snapshot'], existing['role_snapshot'])
         log_action(conn, 'staff_update',
@@ -6503,10 +6522,10 @@ def delete_courier_route(shift_id, staff_id, route_id):
         conn.execute('DELETE FROM courier_extra_routes WHERE id=?', (route_id,))
         aggregate_km = float(existing['km'] or 0) - float(route['km'] or 0)
         aggregate_orders = int(existing['orders'] or 0) - 1
-        base_pay = _recalc_courier_base_pay(existing, aggregate_km, aggregate_orders)
+        base_pay = day_pay.row_pay(existing, day_pay.shift_rules(conn, shift_id), aggregate_km, aggregate_orders)
         conn.execute('UPDATE employee_shifts SET km=?, orders=?, base_pay=? WHERE id=?',
                      (aggregate_km, aggregate_orders, base_pay, staff_id))
-        auto_bonuses = calculate_bonuses(conn, shift_id)
+        auto_bonuses = calculate_bonuses(conn, shift_id, edited_staff_id=staff_id)
         total_row = conn.execute('SELECT total_amount FROM employee_shifts WHERE id=?', (staff_id,)).fetchone()
         role_lbl = ROLE_LABELS.get(existing['role_snapshot'], existing['role_snapshot'])
         log_action(conn, 'staff_update',
@@ -6575,7 +6594,11 @@ def pay_staff(shift_id, staff_id):
         ).fetchone()
         if not row:
             return jsonify({'error': 'Не найдено'}), 404
-        if row['employee_id']:
+        frozen = conn.execute('SELECT pay_monthly FROM closed_staff_payment_modes WHERE staff_id=?',
+                              (staff_id,)).fetchone()
+        if frozen and frozen['pay_monthly']:
+            return jsonify({'error': 'pay_monthly'}), 400
+        if row['employee_id'] and not frozen:
             emp = conn.execute('SELECT role, pay_monthly FROM employees WHERE id=?', (row['employee_id'],)).fetchone()
             if emp:
                 shift_row_dt = conn.execute('SELECT date FROM shifts WHERE id=?', (shift_id,)).fetchone()
@@ -7096,6 +7119,7 @@ def _export_shift_to_gdrive_xlsx(shift_id):
             if not shift:
                 return
 
+            pay_rules = day_pay.shift_rules(conn, shift_id)
             rev = dict(conn.execute(
                 'SELECT * FROM shift_revenue WHERE shift_id=?', (shift_id,)
             ).fetchone() or {})
@@ -7191,9 +7215,9 @@ def _export_shift_to_gdrive_xlsx(shift_id):
             km      = c['km'] or 0
             orders  = c['orders'] or 0
             hours   = c['hours_worked'] or 0
-            km_rate = c['rate_per_km_snapshot'] or 10
-            or_rate = c['rate_per_order_snapshot'] or 100
-            hr_rate = c['rate_snapshot'] or 0
+            hr_rate, km_rate, or_rate = day_pay.rates(
+                pay_rules.get('courier'), c['rate_snapshot'],
+                c['rate_per_km_snapshot'], c['rate_per_order_snapshot'])
             bonus_amt   = c['bonus_amount'] or 0
             penalty_amt = c['penalty_amount'] or 0
             w(r, 11, c['full_name_snapshot'])          # K
@@ -7253,7 +7277,7 @@ def _export_shift_to_gdrive_xlsx(shift_id):
             base_pay  = s['base_pay'] or 0
             w(r, 11, s['full_name_snapshot'])
             w(r, 12, s['role_snapshot'])              # L = роль (для корректного реимпорта)
-            w(r, 13, s['rate_snapshot'] or 0)        # M = ставка
+            w(r, 13, day_pay.rates(pay_rules.get(s['role_snapshot']), s['rate_snapshot'])[0])
             if s['shift_start']:
                 w(r, 14, s['shift_start'])            # N = начало
             if s['shift_end']:
@@ -7279,7 +7303,7 @@ def _export_shift_to_gdrive_xlsx(shift_id):
             cl = cleaners[0]
             total_cl = sum(s['total_amount'] or 0 for s in cleaners)
             w(22, 11, 'Уборщица')
-            w(22, 13, cl['rate_snapshot'] or 0)
+            w(22, 13, day_pay.rates(pay_rules.get(cl['role_snapshot']), cl['rate_snapshot'])[0])
             w(22, 16, sum(s['hours_worked'] or 0 for s in cleaners))
             w(22, 21, 'Да' if cl['is_paid'] else '')
             w(22, 22, total_cl)
@@ -7425,6 +7449,8 @@ def close_shift(shift_id):
                     'UPDATE shift_revenue SET actual_cash_comment=? WHERE shift_id=?',
                     (actual_cash_comment, shift_id)
                 )
+            branch_id = conn.execute('SELECT branch_id FROM shifts WHERE id=?', (shift_id,)).fetchone()[0]
+            day_pay.freeze_settings(conn, shift_id, _shift_bonus_hints(conn, branch_id))
             log_action(conn, 'shift_close', 'Смена закрыта', shift_id=shift_id)
             conn.commit()
         flash('Смена закрыта', 'success')
@@ -7444,6 +7470,7 @@ def reopen_shift(shift_id):
             "UPDATE shifts SET status='open', closed_by=NULL, closed_at=NULL WHERE id=?",
             (shift_id,)
         )
+        day_pay.reopen(conn, shift_id)
         log_action(conn, 'shift_reopen', 'Смена переоткрыта', shift_id=shift_id)
         conn.commit()
     flash('Смена переоткрыта', 'success')
@@ -8673,6 +8700,10 @@ def settings():
             bonus_rules.append(d)
         bonus_rules.sort(key=lambda d: (d['branch_label'], d['role'], d['threshold_pct']))
         branches = conn.execute('SELECT * FROM branches WHERE is_active=1 ORDER BY name').fetchall()
+        pay_calendar = None
+        if tab == 'bonuses' and request.args.get('section') == 'double':
+            pay_calendar = day_pay.calendar_context(conn, branches, request.args.get('branch_id', type=int),
+                                                    request.args.get('day'))
         rate_templates = conn.execute(
             'SELECT * FROM rate_templates ORDER BY role, name'
         ).fetchall()
@@ -8744,7 +8775,7 @@ def settings():
         exp_cats=exp_cats, exp_cats_parents=exp_cats_parents,
         cat_branches=cat_branches,
         kpi_blocks=kpi_blocks,
-        bonus_rules=bonus_rules, branches=branches,
+        bonus_rules=bonus_rules, branches=branches, pay_calendar=pay_calendar,
         rate_templates=rate_templates,
         tmpl_branches=tmpl_branches, tmpl_history=tmpl_history,
         api_tokens=api_tokens, api_log=api_log,
@@ -9012,6 +9043,67 @@ def move_dashboard_block(block_key):
                 )
             conn.commit()
     return redirect(url_for('settings', tab='dashboard', dashboard_period=period_group))
+
+
+@app.route('/settings/day-pay', methods=['POST'])
+@login_required
+@menu_permission_required('settings_bonuses')
+def save_day_pay():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error='Проверьте данные.'), 400
+    branch_id, day = data.get('branch_id'), data.get('day')
+    try:
+        if type(branch_id) is not int or not 0 < branch_id < 2**63 or date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error='Проверьте филиал и дату.'), 400
+
+    with get_db() as conn:
+        # Проверка статуса и пересчёт в одной транзакции, без гонки с закрытием смены.
+        conn.execute('BEGIN IMMEDIATE')
+        branch = conn.execute('SELECT name FROM branches WHERE id=? AND is_active=1', (branch_id,)).fetchone()
+        if not branch:
+            return jsonify(ok=False, error='Филиал недоступен.'), 400
+        shift, locked, paid_roles = day_pay.shift_state(conn, branch_id, day)
+        if locked:
+            return jsonify(ok=False, error='Закрытые и импортированные смены изменять нельзя.'), 409
+        roles = dict(conn.execute('SELECT code, name FROM positions WHERE is_active=1'))
+        try:
+            changes = day_pay.parse_changes(data.get('changes'), roles.keys())
+        except ValueError as err:
+            return jsonify(ok=False, error=str(err)), 400
+        if paid_roles.intersection(changes):
+            return jsonify(ok=False, error='По выбранной роли уже есть выплаты. Обновите страницу.'), 409
+
+        if 'previous' in data and data['previous'] != day_pay.day_rules(conn, branch_id, day):
+            return jsonify(ok=False, error='Настройки на этот день уже изменены. Обновите страницу.'), 409
+        shift_id = shift['id'] if shift else None
+        summary = []
+        for role, rule in changes.items():
+            conn.execute('DELETE FROM day_pay_rules WHERE branch_id=? AND date=? AND role=?',
+                         (branch_id, day, role))
+            parts = ['часы']
+            if rule:
+                conn.execute('''INSERT INTO day_pay_rules
+                    (branch_id, date, role, factor, multiply_km, multiply_orders)
+                    VALUES (?,?,?,?,?,?)''', (branch_id, day, role, *rule))
+                if rule[1]:
+                    parts.append('км')
+                if rule[2]:
+                    parts.append('заказы')
+            detail = f'×{rule[0]:g} ({", ".join(parts)})' if rule else 'обычная ставка'
+            summary.append(f'{roles[role]} — {detail}')
+        if shift:
+            rules = day_pay.shift_rules(conn, shift_id)
+            for row in conn.execute('SELECT * FROM employee_shifts WHERE shift_id=?', (shift_id,)).fetchall():
+                if row['role_snapshot'] in changes:
+                    base = day_pay.row_pay(row, rules, row['km'], row['orders'])
+                    conn.execute('UPDATE employee_shifts SET base_pay=? WHERE id=?', (base, row['id']))
+            calculate_bonuses(conn, shift_id, only_roles=changes)
+        log_action(conn, 'day_pay', f"Оплата за {day}, {branch['name']}. " + ', '.join(summary), shift_id=shift_id)
+        rules = day_pay.day_rules(conn, branch_id, day)
+    return jsonify(ok=True, rules=rules)
 
 
 @app.route('/settings/bonus-rules/add', methods=['POST'])
@@ -14496,24 +14588,31 @@ def _format_phone(raw):
     return f'{digits[0]}-{digits[1:4]}-{digits[4:7]}-{digits[7:11]}'
 
 
-def calculate_bonuses(conn, shift_id):
-    """Recalculate auto_bonus for all staff in a shift based on bonus_rules."""
-    rev = conn.execute(
-        'SELECT total_revenue FROM shift_revenue WHERE shift_id=?', (shift_id,)
-    ).fetchone()
+def calculate_bonuses(conn, shift_id, only_roles=None, edited_staff_id=None):
+    """В открытой смене считаем премии по ролям, в закрытой сохраняем начисленные суммы."""
+    shift = conn.execute('SELECT status, branch_id FROM shifts WHERE id=?', (shift_id,)).fetchone()
+    if not shift:
+        return []
+    closed = shift['status'] == 'closed'
+    if closed and edited_staff_id is None:
+        # Изменение настроек или выручки не должно пересчитывать зарплату в архиве.
+        return []
+    branch_id = shift['branch_id']
+    rev = conn.execute('SELECT total_revenue FROM shift_revenue WHERE shift_id=?', (shift_id,)).fetchone()
     total_revenue = float((rev['total_revenue'] or 0) if rev else 0)
 
-    shift = conn.execute('SELECT branch_id FROM shifts WHERE id=?', (shift_id,)).fetchone()
-    branch_id = shift['branch_id'] if shift else None
-
     staff = conn.execute(
-        'SELECT id, role_snapshot, hours_worked, base_pay, bonus_amount, penalty_amount '
+        'SELECT id, role_snapshot, hours_worked, base_pay, bonus_amount, penalty_amount, auto_bonus '
         'FROM employee_shifts WHERE shift_id=?', (shift_id,)
     ).fetchall()
+    if closed:
+        staff = [s for s in staff if s['id'] == edited_staff_id]
+    if only_roles is not None:
+        staff = [s for s in staff if s['role_snapshot'] in only_roles]
     if not staff:
         return []
 
-    rules = conn.execute('''
+    rules = [] if closed else conn.execute('''
         SELECT br.role, br.threshold_pct, br.bonus_pct
         FROM bonus_rules br
         WHERE br.is_active=1
@@ -14552,9 +14651,11 @@ def calculate_bonuses(conn, shift_id):
             h = float(s['hours_worked'] or 0)
             auto_bonus_per_id[s['id']] = round(bonus_pool * h / total_hours) if total_hours > 0 else 0
 
+    pay_rules = day_pay.shift_rules(conn, shift_id)
     results = []
     for s in staff:
-        ab = auto_bonus_per_id.get(s['id'], 0)
+        # При явной ручной правке одной строки в архиве сохраняем её прежнюю автопремию.
+        ab = (s['auto_bonus'] or 0) if closed else auto_bonus_per_id.get(s['id'], 0)
         new_total = round(float(s['base_pay'] or 0) + float(s['bonus_amount'] or 0) + ab - float(s['penalty_amount'] or 0))
         conn.execute(
             'UPDATE employee_shifts SET auto_bonus=?, total_amount=?, '
@@ -14562,7 +14663,8 @@ def calculate_bonuses(conn, shift_id):
             'WHERE id=?',
             (ab, new_total, new_total, s['id'])
         )
-        results.append({'id': s['id'], 'auto_bonus': ab, 'total_amount': new_total})
+        results.append({'id': s['id'], 'auto_bonus': ab, 'total_amount': new_total,
+                        'pay_rule': pay_rules.get(s['role_snapshot'])})
     return results
 
 
@@ -20207,15 +20309,19 @@ def change_settings():
 def change_manual_save():
     data = request.json or {}
     with get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
         for shift_id_str, amount_str in data.items():
             try:
                 sid = int(shift_id_str)
                 amt = float(str(amount_str).replace(' ', '').replace(',', '.') or 0)
             except (ValueError, TypeError):
                 continue
-            shift = conn.execute('SELECT id FROM shifts WHERE id=?', (sid,)).fetchone()
+            shift = conn.execute('SELECT status FROM shifts WHERE id=?', (sid,)).fetchone()
             if not shift:
                 continue
+            if shift['status'] != 'open':
+                conn.rollback()
+                return jsonify(ok=False, error='Закрытую смену изменять нельзя.'), 409
             conn.execute('UPDATE shift_revenue SET change_amount=? WHERE shift_id=?', (amt, sid))
         conn.commit()
     return jsonify({'ok': True})

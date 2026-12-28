@@ -154,8 +154,10 @@
                       <span class="change-val" style="font-size:13px; color:{% if is_closed %}#9ca3af{% else %}#374151{% endif %};">{{ cell.change_amount | money }}</span>
                       {% endif %}
                       <span class="d-flex gap-1 align-items-center">
+                        {% if not is_closed %}
                         <i class="bi bi-pencil-square change-edit-btn" style="color:#9ca3af; font-size:13px; cursor:pointer;"
                            onclick="startEdit(this.closest('.change-cell'))" title="Изменить размен"></i>
+                        {% endif %}
                         {% if is_closed %}
                         <i class="bi bi-unlock-fill shift-toggle-btn" style="color:#22c55e; font-size:13px; cursor:pointer;"
                            onclick="reopenShift({{ cell.shift_id }}, this)" title="Открыть смену"></i>
@@ -404,7 +406,7 @@ function saveEdit(cell) {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body)
   }).then(r => r.json()).then(d => {
-    if (!d.ok) return;
+    if (!d.ok) { showToast(d.error || 'Размен не сохранён'); return; }
     const view = cell.querySelector('.change-view');
     let span = view.querySelector('.change-val');
     if (amount > 0) {
