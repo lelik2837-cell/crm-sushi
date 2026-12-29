@@ -288,3 +288,16 @@ CREATE TABLE IF NOT EXISTS closed_staff_payment_modes (
     staff_id INTEGER PRIMARY KEY REFERENCES employee_shifts(id) ON DELETE CASCADE,
     pay_monthly INTEGER NOT NULL
 );
+
+-- Назначения по имени хранят собственное имя для истории, в том числе после увольнения.
+CREATE TABLE IF NOT EXISTS day_pay_employee_rules (
+    branch_id INTEGER NOT NULL REFERENCES branches(id),
+    date DATE NOT NULL,
+    role TEXT NOT NULL,
+    employee_id INTEGER NOT NULL,
+    employee_name TEXT NOT NULL,
+    factor REAL NOT NULL CHECK (factor > 1),
+    multiply_km INTEGER NOT NULL DEFAULT 0 CHECK (multiply_km IN (0,1)),
+    multiply_orders INTEGER NOT NULL DEFAULT 0 CHECK (multiply_orders IN (0,1)),
+    PRIMARY KEY (branch_id, date, role, employee_id)
+);

@@ -1026,12 +1026,14 @@ const DAY_PAY_LABELS = {{ role_labels | tojson }};
 function showDayPay() {
   const lines = document.getElementById('day-pay-lines');
   lines.replaceChildren();
-  DAY_PAY_RULES.forEach((rule, role) => {
+  DAY_PAY_RULES.forEach(rule => {
+    const role = rule.role;
+    const prefix = rule.employee_name ? rule.employee_name + ' · ' : '';
     const parts = ['часы'];
     if (rule.multiply_km) parts.push('километры');
     if (rule.multiply_orders) parts.push('заказы');
     const line = document.createElement('div');
-    line.textContent = (DAY_PAY_LABELS[role] || role) + ' ×' + String(rule.factor).replace('.', ',') + ' · ' + parts.join(', ');
+    line.textContent = prefix + (DAY_PAY_LABELS[role] || role) + ' ×' + String(rule.factor).replace('.', ',') + ' · ' + parts.join(', ');
     lines.appendChild(line);
   });
   document.getElementById('day-pay-info').style.display = DAY_PAY_RULES.size ? 'block' : 'none';
@@ -1481,7 +1483,8 @@ function calcStaffTotal(row) {
     return {base: Number(row.dataset.base), total: Number(row.dataset.total),
             autoBonus: Number(row.dataset.autoBonus)};
   }
-  const rule = DAY_PAY_RULES.get(row.dataset.role);
+  const rule = DAY_PAY_RULES.get(row.dataset.employeeId + ':' + row.dataset.role)
+            || DAY_PAY_RULES.get(row.dataset.role);
   const rate    = Number(row.dataset.rate) * (rule?.factor ?? 1);
   const rateKm  = Number(row.dataset.rateKm) * (rule?.multiply_km ? rule.factor : 1);
   const rateOrd = Number(row.dataset.rateOrd) * (rule?.multiply_orders ? rule.factor : 1);
@@ -1993,6 +1996,9 @@ function applyAutoBonuses(bonuses) {
     if (!row) return;
     if (b.pay_rule) DAY_PAY_RULES.set(row.dataset.role, b.pay_rule);
     else DAY_PAY_RULES.delete(row.dataset.role);
+    const personalKey = row.dataset.employeeId + ':' + row.dataset.role;
+    if (b.personal_rule) DAY_PAY_RULES.set(personalKey, b.personal_rule);
+    else DAY_PAY_RULES.delete(personalKey);
     row.dataset.autoBonus = b.auto_bonus || 0;
     const ab = Math.round(b.auto_bonus || 0);
     const abEl = row.querySelector('.sf-auto-bonus');

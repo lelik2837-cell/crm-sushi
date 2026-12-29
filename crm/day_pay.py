@@ -1,21 +1,29 @@
-"""Коэффициенты оплаты по дате смены, филиалу и роли сотрудника."""
-import calendar
+"""Повышенная оплата на дату смены для конкретного сотрудника или всей роли."""
 import json
 import re
-from datetime import date, timedelta
+from datetime import date
 from math import isfinite
 
 
+def rule_key(role, employee_id=None):
+    return f'{employee_id}:{role}' if employee_id else role
+
+
+def effective_rule(rules, role, employee_id):
+    """Персональная ставка заменяет ставку роли, коэффициенты не перемножаются."""
+    return rules.get(rule_key(role, employee_id)) or rules.get(role)
+
+
 def shift_rules(conn, shift_id):
-    frozen = conn.execute('SELECT day_rules FROM closed_shift_pay_settings WHERE shift_id=?', (shift_id,)).fetchone()
-    if frozen:
-        return json.loads(frozen[0])
-    rows = conn.execute('''
-        SELECT r.role, r.factor, r.multiply_km, r.multiply_orders
-        FROM shifts s JOIN day_pay_rules r ON r.branch_id=s.branch_id AND r.date=s.date
-        WHERE s.id=? AND s.import_batch_id IS NULL
-    ''', (shift_id,))
-    return {row['role']: dict(row) for row in rows}
+    shift = conn.execute("""
+        SELECT s.branch_id, s.date, s.import_batch_id, f.day_rules
+        FROM shifts s LEFT JOIN closed_shift_pay_settings f ON f.shift_id=s.id WHERE s.id=?
+    """, (shift_id,)).fetchone()
+    if not shift or shift['import_batch_id'] is not None:
+        return {}
+    if shift['day_rules']:
+        return json.loads(shift['day_rules'])
+    return day_rules(conn, shift['branch_id'], shift['date'])
 
 
 def rates(rule, hourly, per_km=0, per_order=0):
@@ -32,7 +40,7 @@ def base_pay(rule, hourly, per_km, per_order, hours, km, orders):
 
 
 def row_pay(row, rules, km, orders):
-    return base_pay(rules.get(row['role_snapshot']), row['rate_snapshot'],
+    return base_pay(effective_rule(rules, row['role_snapshot'], row['employee_id']), row['rate_snapshot'],
                     row['rate_per_km_snapshot'], row['rate_per_order_snapshot'],
                     row['hours_worked'], km, orders)
 
@@ -72,40 +80,16 @@ def shift_state(conn, branch_id, day):
 
 
 def day_rules(conn, branch_id, day):
-    return {r['role']: dict(r) for r in conn.execute('''
+    rules = {r['role']: dict(r) for r in conn.execute("""
         SELECT role, factor, multiply_km, multiply_orders FROM day_pay_rules
         WHERE branch_id=? AND date=?
-    ''', (branch_id, day))}
-
-
-def calendar_context(conn, branches, branch_id, day):
-    if not branches:
-        return None
-    if branch_id not in {b['id'] for b in branches}:
-        branch_id = branches[0]['id']
-    try:
-        selected = date.fromisoformat(day)
-        if not 1 < selected.year < 9999:
-            raise ValueError
-    except (TypeError, ValueError):
-        selected = date.today()
-    day = selected.isoformat()
-    first = selected.replace(day=1)
-    last = selected.replace(day=calendar.monthrange(selected.year, selected.month)[1])
-    marked = {r[0] for r in conn.execute('''
-        SELECT DISTINCT date FROM day_pay_rules WHERE branch_id=? AND date BETWEEN ? AND ?
-    ''', (branch_id, first.isoformat(), last.isoformat()))}
-    closed = {r[0] for r in conn.execute('''
-        SELECT date FROM shifts WHERE branch_id=? AND date BETWEEN ? AND ?
-        AND (status!='open' OR import_batch_id IS NOT NULL)
-    ''', (branch_id, first.isoformat(), last.isoformat()))}
-    shift, locked, paid_roles = shift_state(conn, branch_id, day)
-    return dict(branch_id=branch_id, day=day, selected=selected, marked=marked, closed=closed,
-                prev=(first - timedelta(days=1)).replace(day=1), next=last + timedelta(days=1),
-                weeks=calendar.Calendar().monthdatescalendar(selected.year, selected.month),
-                rules=shift_rules(conn, shift['id']) if locked else day_rules(conn, branch_id, day),
-                paid_roles=paid_roles, locked=locked,
-                has_shift=bool(shift))
+    """, (branch_id, day))}
+    for r in conn.execute("""
+        SELECT role, employee_id, employee_name, factor, multiply_km, multiply_orders
+        FROM day_pay_employee_rules WHERE branch_id=? AND date=?
+    """, (branch_id, day)):
+        rules[rule_key(r['role'], r['employee_id'])] = dict(r)
+    return rules
 
 
 def freeze_payment_modes(conn, shift_id=None):
@@ -145,3 +129,190 @@ def reopen(conn, shift_id):
     conn.execute('DELETE FROM closed_shift_pay_settings WHERE shift_id=?', (shift_id,))
     conn.execute('''DELETE FROM closed_staff_payment_modes
                     WHERE staff_id IN (SELECT id FROM employee_shifts WHERE shift_id=?)''', (shift_id,))
+
+
+def groups(conn):
+    result = {}
+    for row in conn.execute("""
+        SELECT g.id, g.name, g.abbr, b.id AS branch_id
+        FROM branch_groups g
+        LEFT JOIN branch_group_members m ON m.group_id=g.id
+        LEFT JOIN branches b ON b.id=m.branch_id AND b.is_active=1
+        ORDER BY g.sort_order, g.name, b.name
+    """):
+        group = result.setdefault(row['id'], dict(name=row['name'], abbr=row['abbr'], branch_ids=[]))
+        if row['branch_id'] is not None:
+            group['branch_ids'].append(row['branch_id'])
+    return list(result.values())
+
+
+def directory(conn, branch_groups):
+    """Те же филиалы группы и дополнительные должности, что в листе смены."""
+    shared = {}
+    for group in branch_groups:
+        for bid in group['branch_ids']:
+            shared.setdefault(bid, set()).update(group['branch_ids'])
+    employees = {}
+    for row in conn.execute("""
+        WITH roles AS (
+            SELECT id AS employee_id, role FROM employees
+            UNION ALL SELECT employee_id, role FROM employee_roles WHERE is_active=1
+        )
+        SELECT e.id, e.full_name, roles.role, eb.branch_id
+        FROM roles JOIN employees e ON e.id=roles.employee_id
+        JOIN employee_branches eb ON eb.employee_id=e.id
+        JOIN positions p ON p.code=roles.role AND p.is_active=1
+        WHERE e.is_active=1 AND COALESCE(e.is_fired,0)=0
+        ORDER BY e.full_name, e.id, roles.role
+    """):
+        key = rule_key(row['role'], row['id'])
+        emp = employees.setdefault(key, dict(employee_id=row['id'], name=row['full_name'],
+                                              role=row['role'], branches=set()))
+        emp['branches'].update(shared.get(row['branch_id'], {row['branch_id']}))
+    for emp in employees.values():
+        emp['branches'] = sorted(emp['branches'])
+    return employees
+
+
+def assignments(conn):
+    """Один запрос для списка и состава смен, без отдельных запросов на каждую дату."""
+    rows = conn.execute("""
+        WITH rules AS (
+            SELECT branch_id,date,role,NULL employee_id,NULL employee_name,factor,multiply_km,multiply_orders
+            FROM day_pay_rules
+            UNION ALL
+            SELECT branch_id,date,role,employee_id,employee_name,factor,multiply_km,multiply_orders
+            FROM day_pay_employee_rules
+        )
+        SELECT r.*, b.name AS branch, b.is_active, s.status, s.import_batch_id,
+               es.employee_id AS staff_id, es.full_name_snapshot AS staff_name,
+               es.is_paid OR es.paid_amount>0 OR EXISTS (
+                   SELECT 1 FROM salary_payments sp WHERE sp.employee_shift_id=es.id AND sp.amount>0
+               ) AS paid
+        FROM rules r JOIN branches b ON b.id=r.branch_id
+        LEFT JOIN shifts s ON s.branch_id=r.branch_id AND s.date=r.date
+        LEFT JOIN employee_shifts es ON es.shift_id=s.id AND es.role_snapshot=r.role
+        ORDER BY r.date DESC,b.name,r.role,r.employee_name,es.full_name_snapshot
+    """)
+    result = {}
+    for r in rows:
+        key = rule_key(r['role'], r['employee_id'])
+        index = (r['date'], r['branch_id'], key)
+        if index not in result:
+            locked = ''
+            if r['import_batch_id'] is not None or r['status'] == 'closed':
+                locked = 'Смена закрыта'
+            elif not r['is_active']:
+                locked = 'Филиал отключён'
+            result[index] = dict(day=r['date'], branch_id=r['branch_id'], branch=r['branch'],
+                                 role=r['role'], employee_id=r['employee_id'], name=r['employee_name'],
+                                 key=key, factor=r['factor'], multiply_km=bool(r['multiply_km']),
+                                 multiply_orders=bool(r['multiply_orders']), locked=locked, staff=[])
+        item = result[index]
+        if r['paid'] and not item['locked']:
+            item['locked'] = 'Есть выплаты'
+        if not item['employee_id'] and r['staff_name']:
+            item['staff'].append([r['staff_id'], r['staff_name']])
+    # В строке роли показываем только тех, для кого не задано личное правило.
+    for (day, bid, key), item in result.items():
+        if not item['employee_id']:
+            item['staff'] = [[eid, name] for eid, name in item['staff']
+                             if not eid or (day, bid, rule_key(key, eid)) not in result]
+    return list(result.values())
+
+
+class Conflict(ValueError):
+    pass
+
+
+def prepare(conn, data):
+    """Проверить весь набор филиалов до первой записи. Старый формат меняет только роли."""
+    day = data.get('day')
+    bids = data.get('branch_ids', [data.get('branch_id')])
+    if (not isinstance(day, str) or not re.fullmatch(r'\d{4}-\d\d-\d\d', day)
+            or not isinstance(bids, list) or not bids or any(type(b) is not int for b in bids)):
+        raise ValueError('Проверьте филиалы и дату.')
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise ValueError('Проверьте дату.')
+    branches = dict(conn.execute('SELECT id, name FROM branches WHERE is_active=1'))
+    if not set(bids) <= branches.keys():
+        raise ValueError('Филиал недоступен.')
+    roles = dict(conn.execute('SELECT code, name FROM positions WHERE is_active=1'))
+    action = data.get('action')
+    targets = data.get('changes')
+    if action not in (None, 'add', 'edit', 'delete') or not isinstance(targets, dict) or not targets:
+        raise ValueError('Выберите роли или сотрудников.')
+    people = {}
+    if action == 'add' and any(':' in key for key in targets):
+        people = directory(conn, groups(conn))
+    if action in ('edit', 'delete') and (len(bids) != 1 or len(targets) != 1):
+        raise ValueError('Изменяйте по одному назначению.')
+    if action and any((v is None) != (action == 'delete') for v in targets.values()):
+        raise ValueError('Проверьте назначение.')
+    allowed = targets.keys() if action in ('edit', 'delete') else roles.keys() | people.keys()
+    parsed = parse_changes(targets, allowed)
+    plans = []
+    matched = set()
+    for bid in dict.fromkeys(bids):
+        previous = day_rules(conn, bid, day)
+        current = {}
+        for key in targets:
+            if action in ('edit', 'delete'):
+                old = previous.get(key)
+                if not old or data.get('previous') != [old['factor'], old['multiply_km'], old['multiply_orders']]:
+                    raise Conflict('Назначение уже изменено. Обновите страницу.')
+                current[key] = (old['role'], old.get('employee_id'), old.get('employee_name'))
+            elif key in roles:
+                current[key] = (key, None, None)
+            elif bid in people[key]['branches']:
+                emp = people[key]
+                current[key] = (emp['role'], emp['employee_id'], emp['name'])
+        if not current:
+            continue
+        matched.update(current)
+        label = branches[bid]
+        shift, locked, paid_roles = shift_state(conn, bid, day)
+        if locked:
+            raise Conflict(f'{label} — смена закрыта или импортирована. Изменения не сохранены.')
+        if any(role in paid_roles for role, _, _ in current.values()):
+            raise Conflict(f'{label} — по выбранной роли уже есть выплаты.')
+        if action == 'add' and current.keys() & previous.keys():
+            raise Conflict(f'{label} — такое назначение уже есть. Измените его в списке.')
+        if not action and 'previous' in data and data['previous'] != previous:
+            raise Conflict('Настройки на этот день уже изменены. Обновите страницу.')
+        plans.append((bid, label, shift['id'] if shift else None, current, parsed))
+    if matched != targets.keys():
+        raise ValueError('Сотрудник недоступен в выбранных филиалах. Проверьте список.')
+    return plans, roles
+
+
+def update_rules(conn, bid, day, current, changes, roles):
+    summary = []
+    affected = set()
+    for key, (role, eid, name) in current.items():
+        affected.add(role)
+        rule = changes[key]
+        if eid:
+            conn.execute('DELETE FROM day_pay_employee_rules WHERE branch_id=? AND date=? AND role=? AND employee_id=?',
+                         (bid, day, role, eid))
+            if rule:
+                conn.execute("""INSERT INTO day_pay_employee_rules
+                    (branch_id,date,role,employee_id,employee_name,factor,multiply_km,multiply_orders)
+                    VALUES (?,?,?,?,?,?,?,?)""", (bid, day, role, eid, name, *rule))
+        else:
+            conn.execute('DELETE FROM day_pay_rules WHERE branch_id=? AND date=? AND role=?', (bid, day, role))
+            if rule:
+                conn.execute("""INSERT INTO day_pay_rules
+                    (branch_id,date,role,factor,multiply_km,multiply_orders) VALUES (?,?,?,?,?,?)""",
+                             (bid, day, role, *rule))
+        target = roles.get(role, role)
+        if eid:
+            target = f'{name} ({target})'
+        detail = 'назначение удалено'
+        if rule:
+            parts = ['часы'] + (['км'] if rule[1] else []) + (['заказы'] if rule[2] else [])
+            detail = f'×{rule[0]:g} ({", ".join(parts)})'
+        summary.append(f'{target} — {detail}')
+    return affected, ', '.join(summary)

@@ -1,190 +1,149 @@
-{% set cal = pay_calendar %}
-{% if not cal %}
-<div class="alert alert-info">Сначала добавьте активный филиал.</div>
-{% else %}
-{% set months = ['','Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'] %}
-{% macro day_url(day) %}{{ url_for('settings', tab='bonuses', section='double', branch_id=cal.branch_id, day=day) }}{% endmacro %}
 <style>
-    .dp-grid {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px;text-align:center}
-    .dp-weekday {font-size:12px;color:#64748b;padding:6px 0}
-    .dp-day {display:grid;place-items:center;min-height:44px;border-radius:9px;position:relative;
-             color:#1e293b;text-decoration:none;font-weight:500;border:1px solid transparent}
-    .dp-day:hover {background:#f1f5f9;color:#1e293b;border-color:#cbd5e1}
-    .dp-day.dp-locked {color:#878e9a;background:#f8fafc}
-    .dp-day.dp-today {border-color:#e94560}
-    .dp-day.dp-selected {background:#23334e;color:#fff}
-    .dp-dot, .dp-day.dp-marked::after {background:#10b981;border-radius:50%;width:7px;height:7px;display:inline-block}
-    .dp-day.dp-marked::after {content:'';position:absolute;bottom:3px}
-    .dp-day i {position:absolute;top:1px;right:2px;font-size:10px}
-    .dp-role {display:grid;grid-template-columns:minmax(135px,1fr) 100px 60px 72px;align-items:center;
-              gap:12px;padding:12px 4px;border-bottom:1px solid #edf0f4}
-    .dp-role input[type=checkbox] {width:18px;height:18px;margin:0;flex-shrink:0}
-    .dp-role label {cursor:pointer;overflow-wrap:anywhere}
-    .dp-role .dp-option {display:flex;align-items:center;justify-content:center;gap:6px}
-    .dp-role .dp-option span {display:none}
-    .dp-role:has(.dp-enabled:checked) {background:#f4faf8}
-    @media (max-width:575px) {
-        .dp-role {grid-template-columns:minmax(0,1fr) 90px;gap:9px}
-        .dp-heading {display:none}
-        .dp-role .dp-option span {display:inline;font-size:13px}
-        .dp-role .dp-option {justify-content:start}
-    }
+.dp-tools {display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}
+.dp-tools .form-control {width:auto;max-width:100%}
+.dp-picker {position:relative}
+.dp-picker summary {list-style:none;min-width:145px;cursor:pointer;padding-right:2.2rem}
+.dp-picker summary::-webkit-details-marker {display:none}
+.dp-picker[open] summary {border-color:#e94560}
+.dp-menu {position:absolute;top:calc(100% + 5px);left:0;z-index:10;background:white;box-shadow:0 5px 26px #1c263528;
+          border:1px solid #dee2e6;border-radius:10px;padding:12px;width:min(330px,82vw)}
+.dp-menu .form-control {width:100%}
+.dp-checks {display:grid;overflow:auto;max-height:225px;gap:2px}
+.dp-checks label {display:flex;gap:.6rem;align-items:center;padding:7px 8px;border-radius:6px;cursor:pointer;font-size:14px;overflow-wrap:anywhere}
+.dp-checks label:hover,.dp-checks label:has(:checked) {background:#f0f5ff}
+.dp-checks input {margin:0;flex-shrink:0;cursor:pointer}
+.dp-groups {display:flex;flex-wrap:wrap;gap:5px}
+.dp-groups button {font-size:12px;border-radius:20px}
+.dp-groups:not(:empty) {margin-bottom:10px}
+#dp-table th {font-size:11px;white-space:nowrap}
+#dp-table td {font-size:14px;padding:14px 9px;vertical-align:middle}
+#dp-table small {color:#64748b;display:block}
+#dp-table .dp-factor {display:inline-block;font-weight:700;color:#087454;background:#e3f7ef;border-radius:6px;padding:3px 9px}
+#dp-dialog {padding:0;border:0;border-radius:16px;width:min(675px,95vw);max-height:92dvh;color:#212529;box-shadow:0 15px 70px #0f172a36}
+#dp-dialog::backdrop {background:#11182770}
+body:has(#dp-dialog[open]) {overflow:hidden}
+#dp-form {display:flex;flex-direction:column;max-height:92dvh}
+.dp-content {overflow:auto;min-height:0}
+.dp-section+.dp-section,#dp-new:not([hidden])+.dp-section {border-top:1px solid #e7eaf0;padding-top:16px;margin-top:16px}
+#dp-branches, #dp-targets {grid-template-columns:repeat(2,minmax(0,1fr));max-height:155px}
+#dp-status:empty,#dp-error:empty {display:none}
+@media (max-width:767px) {
+  .dp-tools .dp-picker {flex:1 1 100%}
+  .dp-tools .dp-menu {width:100%}
+  #dp-table thead {display:none}
+  #dp-table,#dp-table tbody,#dp-table td {display:block}
+  #dp-table tr {display:grid;grid-template-columns:1fr auto;align-items:center;padding:10px 0;border-bottom:1px solid #dee2e6}
+  #dp-table td {border:none;padding:4px 0}
+  #dp-table td:nth-child(2),#dp-table td:nth-child(4) {text-align:right}
+  #dp-table td:nth-child(3),#dp-table td:last-child {grid-column:1/-1}
+  #dp-table td:nth-child(4) {grid-row:2;grid-column:2}
+  #dp-table td:nth-child(3) {grid-row:2;grid-column:1}
+  #dp-branches,#dp-targets {grid-template-columns:1fr}
+}
 </style>
-<div class="row g-4">
-    <div class="col-lg-5 col-xl-4">
-        <div class="card card-body">
-            <label class="form-label fw-semibold" for="dp-branch">Филиал</label>
-            <select id="dp-branch" class="form-select mb-4" onchange="const target=this.value; this.value=this.querySelector('[selected]').value; location.href=target">
-                {% for b in branches %}
-                <option value="{{ url_for('settings', tab='bonuses', section='double', branch_id=b.id, day=cal.day) }}"
-                        {% if b.id == cal.branch_id %}selected{% endif %}>{{ b.name }}</option>
-                {% endfor %}
-            </select>
-            <div class="d-flex align-items-center justify-content-between mb-2">
-                <a href="{{ day_url(cal.prev) }}" class="btn btn-sm btn-light" aria-label="Предыдущий месяц"><i class="bi bi-chevron-left"></i></a>
-                <strong>{{ months[cal.selected.month] }} {{ cal.selected.year }}</strong>
-                <a href="{{ day_url(cal.next) }}" class="btn btn-sm btn-light" aria-label="Следующий месяц"><i class="bi bi-chevron-right"></i></a>
+<section class="card card-body p-md-4">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <h5 class="fw-bold mb-0">Двойная оплата <span class="text-muted small" id="dp-count"></span></h5>
+        <button type="button" class="btn btn-primary" id="dp-add"><i class="bi bi-plus-lg me-1"></i> Добавить</button>
+    </div>
+    <div class="dp-tools mb-3">
+        <div class="d-flex gap-2 align-items-center flex-wrap">
+            <input class="form-control form-control-sm" type="date" aria-label="Дата с" id="dp-from">
+            <span class="text-muted">—</span>
+            <input class="form-control form-control-sm" type="date" aria-label="Дата по" id="dp-until">
+        </div>
+        {% for code, title in [('branches','Филиалы'), ('roles','Роли'), ('people','Сотрудники')] %}
+        <details class="dp-picker" id="filter-{{ code }}">
+            <summary class="form-select form-select-sm" data-title="{{ title }}">{{ title }}</summary>
+            <div class="dp-menu">
+                {% if code == 'branches' %}<div class="dp-groups"></div>{% endif %}
+                <input type="search" class="form-control form-control-sm mb-2" placeholder="Поиск" aria-label="Поиск · {{ title }}">
+                <div class="dp-checks"></div>
+                <div class="d-flex justify-content-between mt-2">
+                    <button type="button" class="btn btn-sm btn-link dp-clear">Очистить</button>
+                    <button type="button" class="btn btn-sm btn-light dp-done">Готово</button>
+                </div>
             </div>
-            <div class="dp-grid">
-                {% for name in ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'] %}<div class="dp-weekday">{{ name }}</div>{% endfor %}
-                {% for week in cal.weeks %}{% for d in week %}
-                {% set iso = d.isoformat() %}
-                {% if d.month == cal.selected.month %}
-                <a href="{{ day_url(iso) }}" data-day="{{ iso }}"
-                   class="dp-day {{ 'dp-marked' if iso in cal.marked }} {{ 'dp-locked' if iso in cal.closed }} {{ 'dp-today' if iso == today }} {{ 'dp-selected' if iso == cal.day }}"
-                   {% if iso == cal.day %}aria-current="date"{% endif %}>
-                   {{ d.day }}{% if iso in cal.closed %}<i class="bi bi-lock-fill" title="Только просмотр"></i>{% endif %}
-                </a>
-                {% else %}<span></span>{% endif %}
-                {% endfor %}{% endfor %}
+        </details>
+        {% endfor %}
+        <button type="button" class="btn btn-sm btn-link text-secondary" id="dp-reset">Сбросить</button>
+    </div>
+    <div role="status" id="dp-status" class="text-success small mb-2"></div>
+    <table id="dp-table" class="table align-middle mb-0">
+        <thead><tr><th>Дата</th><th>Филиал</th><th>Сотрудник и роль</th><th>Ставка</th><th>Что умножается</th><th class="text-end">Действия</th></tr></thead>
+        <tbody></tbody>
+    </table>
+    <div id="dp-empty" hidden class="text-center text-muted py-5"></div>
+    <button id="dp-more" class="btn btn-light btn-sm mt-3 align-self-center" hidden>Показать ещё</button>
+    <p class="text-muted small mt-3 mb-0"><i class="bi bi-lock me-1"></i>Закрытые смены и роли с выплатами доступны только для просмотра. Начисления защищены.</p>
+</section>
+
+<dialog id="dp-dialog" aria-labelledby="dp-title">
+    <form id="dp-form">
+        <div class="d-flex justify-content-between align-items-center p-3 px-md-4 border-bottom">
+            <h5 id="dp-title" class="fw-bold mb-0">Добавить двойную оплату</h5>
+            <button type="button" class="btn-close" aria-label="Закрыть" data-cancel></button>
+        </div>
+        <div class="dp-content p-3 p-md-4">
+            <div id="dp-existing" class="fw-semibold mb-3" hidden></div>
+            <div class="row g-3 align-items-end mb-3">
+                <div class="col-7">
+                    <label class="form-label fw-semibold" for="dp-day">Дата смены</label>
+                    <input type="date" class="form-control" id="dp-day" required value="{{ today }}">
+                </div>
+                <div class="col-5">
+                    <label class="form-label fw-semibold" for="dp-factor">Коэффициент</label>
+                    <div class="input-group"><span class="input-group-text">×</span>
+                    <input class="form-control" id="dp-factor" inputmode="decimal" required value="2"></div>
+                </div>
             </div>
-            <div class="d-flex align-items-center flex-wrap gap-3 mt-3 small text-muted">
-                <span><i class="dp-dot me-1"></i>Есть коэффициент</span>
-                <span><i class="bi bi-lock-fill"></i> Только просмотр</span>
-                <a class="ms-auto" href="{{ day_url(today) }}">Сегодня</a>
+            <div id="dp-new">
+                <div class="dp-section">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <strong>Филиалы</strong><button type="button" id="dp-clear-branches" class="btn btn-link btn-sm">Очистить</button>
+                    </div>
+                    <div class="dp-groups" id="dp-group-buttons" aria-label="Выбрать группу филиалов"></div>
+                    <div id="dp-branches" class="dp-checks"></div>
+                </div>
+                <div class="dp-section">
+                    <div class="btn-group w-100 mb-2" role="group" aria-label="Кому назначить">
+                        <input type="radio" name="mode" class="btn-check" id="dp-by-person" checked>
+                        <label class="btn btn-outline-secondary" for="dp-by-person">Сотрудники</label>
+                        <input type="radio" name="mode" class="btn-check" id="dp-by-role">
+                        <label class="btn btn-outline-secondary" for="dp-by-role">Вся роль</label>
+                    </div>
+                    <input type="search" id="dp-search" class="form-control form-control-sm mb-2" placeholder="Поиск по имени и роли" aria-label="Поиск по имени и роли">
+                    <div id="dp-targets" class="dp-checks"></div>
+                    <div id="dp-selection" class="small text-muted mt-2"></div>
+                </div>
+            </div>
+            <div class="dp-section">
+                <strong>Умножать оплату</strong>
+                <div class="d-flex flex-wrap gap-3 mt-2">
+                    <label><input class="form-check-input me-1" type="checkbox" checked disabled> За часы</label>
+                    <label><input class="form-check-input me-1" type="checkbox" id="dp-km"> За километры</label>
+                    <label><input class="form-check-input me-1" type="checkbox" id="dp-orders"> За заказы</label>
+                </div>
+                <p class="small text-muted mt-2 mb-0">Личное назначение заменяет коэффициент роли на эту дату. Остальные премии рассчитываются от новой базы.</p>
             </div>
         </div>
-    </div>
-    <div class="col-lg-7 col-xl-8">
-        <form id="dp-form" class="card card-body">
-            <h5 class="fw-bold">Оплата за {{ cal.selected.strftime('%d.%m.%Y') }}</h5>
-            <p class="small text-muted mb-3">Выберите роли и укажите, во сколько раз увеличить часовую ставку.
-                Для километров и заказов включите нужные отметки. Премия от выручки рассчитывается с учётом новой базовой оплаты.</p>
-            {% if cal.locked %}
-            <div class="alert alert-secondary mb-2"><i class="bi bi-lock-fill me-1"></i>Закрытая или импортированная смена. Начисления защищены от изменений.</div>
-            {% elif cal.has_shift %}
-            <div class="alert alert-info py-2 small mb-2">После сохранения начисления по выбранным ролям в открытой смене пересчитаются.</div>
-            {% endif %}
-            <div class="dp-role dp-heading text-muted small fw-semibold">
-                <span>Роль</span><span>Ставка в час</span><span class="text-center">Км</span><span class="text-center">Заказы</span>
+        <div class="border-top p-3 px-md-4">
+            <div id="dp-error" class="small text-danger mb-2" role="alert"></div>
+            <div class="d-flex gap-2 justify-content-end">
+                <button type="button" class="btn btn-light" data-cancel>Отмена</button>
+                <button type="submit" class="btn btn-primary" id="dp-save">Сохранить</button>
             </div>
-            {% for position in positions if position.is_active or position.code in cal.rules %}
-            {% set code = position.code %}
-            {% set rule = cal.rules.get(code) %}
-            {% set blocked = cal.locked or code in cal.paid_roles or not position.is_active %}
-            <div class="dp-role" data-role="{{ code }}">
-                <label class="d-flex align-items-center gap-2">
-                    <input class="form-check-input dp-enabled" type="checkbox" {% if rule %}checked{% endif %} {% if blocked %}disabled{% endif %}>
-                    <span>{{ position.name }}
-                    {% if code in cal.paid_roles %}<small class="d-block text-muted">Есть выплаты</small>{% endif %}
-                    {% if not position.is_active %}<small class="d-block text-muted">Неактивна</small>{% endif %}</span>
-                </label>
-                <div class="input-group input-group-sm">
-                    <span class="input-group-text">×</span>
-                    <input class="form-control dp-factor" type="text" inputmode="decimal" aria-label="{{ position.name }}, коэффициент"
-                           value="{{ rule.factor|int if rule and rule.factor == rule.factor|int else (rule.factor if rule else '2') }}" required {% if blocked or not rule %}disabled{% endif %}>
-                </div>
-                <label class="dp-option">
-                    <input class="form-check-input dp-km" type="checkbox" aria-label="{{ position.name }}, умножать оплату за км"
-                           {% if rule and rule.multiply_km %}checked{% endif %} {% if blocked or not rule %}disabled{% endif %}><span>Километры</span>
-                </label>
-                <label class="dp-option">
-                    <input class="form-check-input dp-orders" type="checkbox" aria-label="{{ position.name }}, умножать оплату за заказы"
-                           {% if rule and rule.multiply_orders %}checked{% endif %} {% if blocked or not rule %}disabled{% endif %}><span>Заказы</span>
-                </label>
-            </div>
-            {% endfor %}
-            {% if not cal.locked %}
-            <div class="d-flex flex-wrap align-items-center gap-3 mt-3">
-                <button class="btn btn-primary" type="submit" disabled>Сохранить на {{ cal.selected.strftime('%d.%m') }}</button>
-                <span id="dp-status" class="small text-muted" role="status">Чтобы вернуть обычную ставку, снимите отметку с роли и сохраните.</span>
-            </div>
-            {% endif %}
-        </form>
-    </div>
-</div>
-{% if not cal.locked %}
-<script>
-(() => {
-    const form = document.getElementById('dp-form');
-    const button = form.querySelector('button[type=submit]');
-    const status = document.getElementById('dp-status');
-    const rows = Array.from(form.querySelectorAll('[data-role]')).filter(row => !row.querySelector('.dp-enabled').disabled);
-    let rules = {{ cal.rules|tojson }};
-    let saving = false;
-    function changes() {
-        const result = {};
-        for (const row of rows) {
-            const role = row.dataset.role;
-            const old = rules[role];
-            if (!row.querySelector('.dp-enabled').checked) {
-                if (old) result[role] = null;
-                continue;
-            }
-            const factor = row.querySelector('.dp-factor').value.trim().replace(',', '.');
-            const km = row.querySelector('.dp-km').checked;
-            const orders = row.querySelector('.dp-orders').checked;
-            if (!old || Number(factor) !== old.factor || km !== !!old.multiply_km || orders !== !!old.multiply_orders)
-                result[role] = {factor, multiply_km: km, multiply_orders: orders};
-        }
-        return result;
-    }
-    form.addEventListener('input', e => {
-        const row = e.target.closest('[data-role]');
-        if (!row) return;
-        const enabled = row.querySelector('.dp-enabled').checked;
-        row.querySelectorAll('.dp-factor,.dp-km,.dp-orders').forEach(el => el.disabled = !enabled);
-        button.disabled = saving || !Object.keys(changes()).length;
-        status.className = 'small text-muted';
-        status.textContent = button.disabled ? '' : 'Есть несохранённые изменения';
-    });
-    window.addEventListener('beforeunload', event => {
-        if (Object.keys(changes()).length) {
-            event.preventDefault();
-            event.returnValue = '';
-        }
-    });
-    form.addEventListener('submit', async event => {
-        event.preventDefault();
-        if (saving) return;
-        const updates = changes();
-        if (!Object.keys(updates).length) return;
-        saving = button.disabled = true;
-        status.textContent = 'Сохранение…';
-        try {
-            const response = await fetch({{ url_for('save_day_pay')|tojson }}, {
-                method: 'POST', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({branch_id: {{ cal.branch_id }}, day: {{ cal.day|tojson }}, previous: rules, changes: updates})
-            });
-            const data = await response.json();
-            if (!data.ok) {
-                status.className = 'small text-danger';
-                status.textContent = data.error;
-                return;
-            }
-            rules = data.rules;
-            document.querySelector('.dp-selected').classList.toggle('dp-marked', Object.keys(rules).length > 0);
-            status.className = 'small text-success';
-            status.textContent = Object.keys(changes()).length ? 'Есть несохранённые изменения' : 'Настройки сохранены.';
-        } catch {
-            status.className = 'small text-danger';
-            status.textContent = 'Не удалось подтвердить сохранение. Обновите страницу и проверьте настройки.';
-        } finally {
-            saving = false;
-            button.disabled = !Object.keys(changes()).length;
-        }
-    });
-})();
+        </div>
+    </form>
+</dialog>
+<script id="dp-data" type="application/json">
+{
+    "assignments": {{ assignments | tojson }},
+    "groups": {{ pay_groups | tojson }},
+    "employees": {{ pay_people | tojson }},
+    "branches": [{% for b in branches %}[{{ b.id }},{{ b.name|tojson }}]{{ ',' if not loop.last }}{% endfor %}],
+    "roles": [{% for p in positions %}[{{ p.code|tojson }},{{ p.name|tojson }},{{ p.is_active }}]{{ ',' if not loop.last }}{% endfor %}],
+    "saveUrl": {{ url_for('save_day_pay')|tojson }}
+}
 </script>
-{% endif %}
-{% endif %}
+<script defer src="{{ url_for('static', filename='day_pay.js', v=1) }}"></script>

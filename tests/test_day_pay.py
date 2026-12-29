@@ -35,7 +35,7 @@ class DayPayTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session.update(user_id=1, role='owner')
         with self.module.get_db() as db:
-            for table in ('day_pay_rules', 'change_log', 'salary_payments', 'courier_extra_routes',
+            for table in ('day_pay_employee_rules', 'day_pay_rules', 'branch_group_members', 'branch_groups', 'change_log', 'salary_payments', 'courier_extra_routes',
                           'employee_shifts', 'shift_revenue', 'shifts'):
                 db.execute('DELETE FROM ' + table)
         self.shift = self.open_shift(self.branch, self.day)
@@ -69,16 +69,18 @@ class DayPayTests(unittest.TestCase):
         with self.module.get_db() as db:
             return dict(db.execute('SELECT * FROM employee_shifts WHERE id=?', (staff_id,)).fetchone())
 
-    def test_sections_and_calendar(self):
+    def test_sections_and_assignment_list(self):
         old = self.client.get('/settings?tab=bonuses').get_data(as_text=True)
         self.assertIn('Премия от выручки', old)
         self.assertIn('Двойная оплата', old)
         self.assertIn('/settings/bonus-rules/add', old)
         html = self.settings()
         self.assertNotIn('/settings/bonus-rules/add', html)
-        self.assertIn('Декабрь 2026', html)
-        self.assertIn('2027-01-01', html)
-        self.assertIn('data-role="courier"', html)
+        self.assertIn('id="dp-add"', html)
+        self.assertIn('id="dp-table"', html)
+        self.assertIn('id="filter-people"', html)
+        self.assertIn('id="dp-day"', html)
+        self.assertIn('day_pay.js', html)
 
     def test_role_day_branch_and_snapshot_isolation(self):
         self.assertTrue(self.save({'courier': rule(), 'admin': rule('1,5')}).json['ok'])
@@ -271,3 +273,101 @@ class DayPayTests(unittest.TestCase):
                 html = response.get_data(as_text=True)
                 self.assertIn('flatpickr.min.js', html)
                 self.assertNotIn('id="editRuleModal"', html)
+
+    def person(self, name, role='courier', branch=None):
+        branch = branch or self.branch
+        with self.module.get_db() as db:
+            eid = db.execute('INSERT INTO employees(branch_id,full_name,role,rate) VALUES(?,?,?,100)',
+                             (branch, name, role)).lastrowid
+            db.execute('INSERT INTO employee_branches(employee_id,branch_id) VALUES(?,?)', (eid, branch))
+            return eid
+
+    def group(self, *bids):
+        with self.module.get_db() as db:
+            gid = db.execute("INSERT INTO branch_groups(name) VALUES('Центр')").lastrowid
+            db.executemany('INSERT INTO branch_group_members(group_id,branch_id) VALUES(?,?)',
+                           [(gid, b) for b in bids])
+            return gid
+
+    def assign(self, changes, bids=None, **extra):
+        data = dict(action='add', branch_ids=bids or [self.branch], day=self.day, changes=changes)
+        data.update(extra)
+        return self.client.post('/settings/day-pay', json=data)
+
+    def test_personal_rule_and_revert_to_role_without_stacking(self):
+        eid = self.person('Мария')
+        key = f'{eid}:courier'
+        first = self.add(employee_id=eid, full_name_snapshot='Мария', bonus_amount=15)
+        second = self.add(employee_id=self.person('Илья'), full_name_snapshot='Илья')
+        self.save({'courier': rule(1.5)})
+        r = self.assign({key: rule(2, True)})
+        self.assertEqual(r.status_code, 200)
+        items = {item['key']: item for item in r.json['assignments']}
+        self.assertEqual(items[key]['name'], 'Мария')
+        self.assertEqual(items['courier']['staff'], [[self.row(second)['employee_id'], 'Илья']])
+        self.assertEqual(self.row(first)['total_amount'], 1065)
+        self.assertEqual(self.row(second)['base_pay'], 800)
+        self.assertEqual(self.assign({key: rule(3)}).status_code, 409)
+        self.assertEqual(self.assign({key: rule(3)}, action='edit', previous=[1.5,False,False]).status_code, 409)
+        self.assertTrue(self.assign({key: rule(3)}, action='edit', previous=[2,True,False]).json['ok'])
+        self.assertEqual(self.row(first)['total_amount'], 1415)
+        self.assertTrue(self.assign({key: None}, action='delete', previous=[3,False,False]).json['ok'])
+        self.assertEqual(self.row(first)['total_amount'], 815)
+        self.assertEqual(self.row(second)['base_pay'], 800)
+
+    def test_group_multiple_people_extra_role_and_date_scope(self):
+        eid = self.person('Елена', 'admin')
+        other = self.person('Алексей', branch=self.other)
+        self.group(self.branch, self.other)
+        with self.module.get_db() as db:
+            db.execute("INSERT INTO employee_roles(employee_id,role,rate) VALUES(?,'courier',100)", (eid,))
+        result = self.assign({f'{eid}:courier': rule(2,False,True), f'{other}:courier': rule()},
+                             [self.branch, self.other, self.branch])
+        self.assertEqual(len(result.json['assignments']), 4)
+        sid = self.open_shift(self.other, self.day)
+        self.assertEqual(self.row(self.add('admin', employee_id=eid))['base_pay'], 400)
+        self.assertEqual(self.row(self.add(shift=sid, employee_id=eid))['base_pay'], 1150)
+        self.assertEqual(self.row(self.add(employee_id=other))['base_pay'], 1000)
+        tomorrow = self.open_shift(self.other, '2027-01-01')
+        self.assertEqual(self.row(self.add(shift=tomorrow, employee_id=eid))['base_pay'], 600)
+
+    def test_multi_branch_rejects_whole_save_for_closed_and_paid(self):
+        self.group(self.branch, self.other)
+        eid = self.person('Иван')
+        current = self.add(employee_id=eid)
+        sid = self.open_shift(self.other, self.day)
+        self.add(shift=sid, employee_id=eid, is_paid=True)
+        for status in ('open', 'closed'):
+            with self.module.get_db() as db:
+                db.execute('UPDATE shifts SET status=? WHERE id=?', (status, sid))
+            result = self.assign({f'{eid}:courier': rule()}, [self.branch,self.other])
+            self.assertEqual(result.status_code, 409)
+            self.assertEqual(self.row(current)['base_pay'], 600)
+            with self.module.get_db() as db:
+                self.assertEqual(self.module.day_pay.assignments(db), [])
+
+    def test_personal_route_and_closed_snapshot(self):
+        eid = self.person('Николай')
+        key = f'{eid}:courier'
+        self.assign({key: rule(2, True, True)})
+        sid = self.add(employee_id=eid)
+        self.assertEqual(self.row(sid)['base_pay'], 1200)
+        saved = self.client.post(f'/shift/{self.shift}/save-staff', json=dict(id=sid, hours_worked=5)).json
+        self.assertEqual(saved['auto_bonuses'][0]['personal_rule']['employee_id'], eid)
+        self.assertEqual(self.row(sid)['base_pay'], 1400)
+        route = self.client.post(f'/shift/{self.shift}/staff/{sid}/route/add', json={'km': 3}).json
+        self.assertEqual(route['total_amount'], 1560)
+        with patch.object(self.module.threading, 'Thread'):
+            self.client.post(f'/shift/{self.shift}/close', data={'closed_by_name':'Тест'})
+        self.assertEqual(self.assign({key: None}, action='delete', previous=[2,True,True]).status_code, 409)
+        with self.module.get_db() as db:
+            self.assertEqual(self.module.day_pay.assignments(db)[0]['locked'], 'Смена закрыта')
+            db.execute('DELETE FROM day_pay_employee_rules')
+            self.assertEqual(self.module.day_pay.shift_rules(db, self.shift)[key]['factor'], 2)
+        self.assertEqual(self.row(sid)['total_amount'], 1560)
+
+    def test_personal_invalid_scope(self):
+        eid = self.person('Другой', branch=self.other)
+        for key in (f'{eid}:courier', f'{eid}:admin', '999999:courier', 'bad:role'):
+            self.assertEqual(self.assign({key: rule()}).status_code, 400)
+        self.assertEqual(self.assign({'cook': rule()}, branch_ids=[]).status_code, 400)
