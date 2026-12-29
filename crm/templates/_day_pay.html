@@ -1,3 +1,34 @@
+{# Как в «Движении наличных». В форме пустой выбор не означает назначение на все филиалы. #}
+{% macro branch_dropdown(id, empty_label) %}
+<div class="dropdown dp-branch-picker" id="{{ id }}">
+    <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle text-start"
+            data-bs-toggle="dropdown" data-bs-auto-close="outside" aria-expanded="false" style="min-width:160px">
+        <span data-empty="{{ empty_label }}">{{ empty_label }}</span>
+    </button>
+    <ul class="dropdown-menu p-2" style="min-width:220px;max-height:min(320px,40dvh);overflow-y:auto">
+        {% if pay_groups %}
+        <li><div class="text-muted px-1 mb-1" style="font-size:0.75rem">ГРУППЫ</div></li>
+        {% for g in pay_groups %}
+        <li class="mb-1">
+            <button type="button" class="btn btn-sm btn-outline-primary w-100 text-start px-2 py-1"
+                    data-ids="{{ g.branch_ids|join(',') }}" {% if not g.branch_ids %}disabled{% endif %}>
+                <i class="bi bi-collection me-1"></i>{{ g.name }}
+                <span class="text-muted small">({{ g.branch_ids|length }})</span>
+            </button>
+        </li>
+        {% endfor %}
+        <li><hr class="dropdown-divider my-1"></li>
+        {% endif %}
+        <li class="mb-1">
+            <label class="dropdown-item rounded d-flex align-items-center gap-2 py-1 px-2">
+                <input type="checkbox" class="dp-all">
+                <span class="fw-semibold small">Все филиалы</span>
+            </label>
+        </li>
+        <li><hr class="dropdown-divider my-1"></li>
+    </ul>
+</div>
+{% endmacro %}
 <style>
 .dp-tools {display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}
 .dp-tools .form-control {width:auto;max-width:100%}
@@ -12,9 +43,8 @@
 .dp-checks label {display:flex;gap:.6rem;align-items:center;padding:7px 8px;border-radius:6px;cursor:pointer;font-size:14px;overflow-wrap:anywhere}
 .dp-checks label:hover,.dp-checks label:has(:checked) {background:#f0f5ff}
 .dp-checks input {margin:0;flex-shrink:0;cursor:pointer}
-.dp-groups {display:flex;flex-wrap:wrap;gap:5px}
-.dp-groups button {font-size:12px;border-radius:20px}
-.dp-groups:not(:empty) {margin-bottom:10px}
+.dp-branch-picker label {cursor:pointer;white-space:normal}
+.dp-branch-picker .dropdown-menu {width:max-content;max-width:min(340px,78vw)}
 #dp-table th {font-size:11px;white-space:nowrap}
 #dp-table td {font-size:14px;padding:14px 9px;vertical-align:middle}
 #dp-table small {color:#64748b;display:block}
@@ -25,7 +55,7 @@ body:has(#dp-dialog[open]) {overflow:hidden}
 #dp-form {display:flex;flex-direction:column;max-height:92dvh}
 .dp-content {overflow:auto;min-height:0}
 .dp-section+.dp-section,#dp-new:not([hidden])+.dp-section {border-top:1px solid #e7eaf0;padding-top:16px;margin-top:16px}
-#dp-branches, #dp-targets {grid-template-columns:repeat(2,minmax(0,1fr));max-height:155px}
+#dp-targets {grid-template-columns:repeat(2,minmax(0,1fr));max-height:155px}
 #dp-status:empty,#dp-error:empty {display:none}
 @media (max-width:767px) {
   .dp-tools .dp-picker {flex:1 1 100%}
@@ -38,7 +68,7 @@ body:has(#dp-dialog[open]) {overflow:hidden}
   #dp-table td:nth-child(3),#dp-table td:last-child {grid-column:1/-1}
   #dp-table td:nth-child(4) {grid-row:2;grid-column:2}
   #dp-table td:nth-child(3) {grid-row:2;grid-column:1}
-  #dp-branches,#dp-targets {grid-template-columns:1fr}
+  #dp-targets {grid-template-columns:1fr}
 }
 </style>
 <section class="card card-body p-md-4">
@@ -52,11 +82,11 @@ body:has(#dp-dialog[open]) {overflow:hidden}
             <span class="text-muted">—</span>
             <input class="form-control form-control-sm" type="date" aria-label="Дата по" id="dp-until">
         </div>
-        {% for code, title in [('branches','Филиалы'), ('roles','Роли'), ('people','Сотрудники')] %}
+        {{ branch_dropdown('filter-branches', 'Все филиалы') }}
+        {% for code, title in [('roles','Роли'), ('people','Сотрудники')] %}
         <details class="dp-picker" id="filter-{{ code }}">
             <summary class="form-select form-select-sm" data-title="{{ title }}">{{ title }}</summary>
             <div class="dp-menu">
-                {% if code == 'branches' %}<div class="dp-groups"></div>{% endif %}
                 <input type="search" class="form-control form-control-sm mb-2" placeholder="Поиск" aria-label="Поиск · {{ title }}">
                 <div class="dp-checks"></div>
                 <div class="d-flex justify-content-between mt-2">
@@ -99,11 +129,10 @@ body:has(#dp-dialog[open]) {overflow:hidden}
             </div>
             <div id="dp-new">
                 <div class="dp-section">
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                        <strong>Филиалы</strong><button type="button" id="dp-clear-branches" class="btn btn-link btn-sm">Очистить</button>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <strong>Филиалы</strong>
+                        {{ branch_dropdown('dp-branches', 'Выберите филиалы') }}
                     </div>
-                    <div class="dp-groups" id="dp-group-buttons" aria-label="Выбрать группу филиалов"></div>
-                    <div id="dp-branches" class="dp-checks"></div>
                 </div>
                 <div class="dp-section">
                     <div class="btn-group w-100 mb-2" role="group" aria-label="Кому назначить">
@@ -139,11 +168,10 @@ body:has(#dp-dialog[open]) {overflow:hidden}
 <script id="dp-data" type="application/json">
 {
     "assignments": {{ assignments | tojson }},
-    "groups": {{ pay_groups | tojson }},
     "employees": {{ pay_people | tojson }},
     "branches": [{% for b in branches %}[{{ b.id }},{{ b.name|tojson }}]{{ ',' if not loop.last }}{% endfor %}],
     "roles": [{% for p in positions %}[{{ p.code|tojson }},{{ p.name|tojson }},{{ p.is_active }}]{{ ',' if not loop.last }}{% endfor %}],
     "saveUrl": {{ url_for('save_day_pay')|tojson }}
 }
 </script>
-<script defer src="{{ url_for('static', filename='day_pay.js', v=1) }}"></script>
+<script defer src="{{ url_for('static', filename='day_pay.js', v=2) }}"></script>

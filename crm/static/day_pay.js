@@ -1,7 +1,7 @@
 (() => {
     'use strict';
     const $ = id => document.getElementById(id);
-    const {assignments, groups, employees, branches, roles, saveUrl} = JSON.parse($('dp-data').textContent);
+    const {assignments, employees, branches, roles, saveUrl} = JSON.parse($('dp-data').textContent);
     const roleNames = new Map(roles);
     const employeeChoices = Object.entries(employees);
     const nameFor = role => roleNames.get(role) || role;
@@ -9,7 +9,7 @@
     const factorLabel = n => '×' + String(n).replace('.', ',');
     const checkboxes = el => [...el.querySelectorAll('input[type=checkbox]')];
     const selected = el => checkboxes(el).filter(box => box.checked).map(box => box.value);
-    const branchIds = () => selected($('dp-branches')).map(Number);
+    const branchIds = () => formBranches.values().map(Number);
     const dialog = $('dp-dialog');
     let items = assignments;
     let editing = null;
@@ -44,30 +44,47 @@
         }
     }
 
-    function groupButtons(bar, container) {
-        if (groups.some(g => g.branch_ids.length)) bar.append(node('small', 'Группы', 'text-muted align-self-center me-1'));
-        for (const group of groups) {
-            if (!group.branch_ids.length) continue;
-            const button = node('button', group.abbr || group.name, 'btn btn-sm btn-outline-primary');
-            button.type = 'button';
-            button.title = 'Группа «' + group.name + '» · филиалов ' + group.branch_ids.length;
-            button.dataset.ids = group.branch_ids.join(',');
-            button.onclick = () => {
-                const members = checkboxes(container).filter(box => group.branch_ids.includes(Number(box.value)));
-                const enable = !members.every(box => box.checked);
-                members.forEach(box => { box.checked = enable; });
-                container.dispatchEvent(new Event('change', {bubbles:true}));
-            };
-            bar.append(button);
+    function branchPicker(id, choices, isFilter, onChange) {
+        const picker = $(id);
+        const menu = picker.querySelector('.dropdown-menu');
+        const caption = picker.querySelector('[data-empty]');
+        const all = picker.querySelector('.dp-all');
+        const boxes = [];
+        for (const [bid, name] of choices) {
+            const li = node('li');
+            const label = node('label', null, 'dropdown-item rounded d-flex align-items-center gap-2 py-1 px-2');
+            const box = node('input', null, 'branch-cb');
+            box.type = 'checkbox';
+            box.value = bid;
+            boxes.push(box);
+            label.append(box, node('span', name, 'small'));
+            li.append(label);
+            menu.append(li);
         }
-    }
-
-    function updateGroups(bar, selectedIds) {
-        bar.querySelectorAll('button[data-ids]').forEach(button => {
-            const on = button.dataset.ids.split(',').every(id => selectedIds.includes(Number(id)));
-            button.classList.toggle('active', on);
-            button.setAttribute('aria-pressed', on);
+        const values = () => boxes.filter(box => box.checked).map(box => box.value);
+        function sync() {
+            const count = values().length;
+            all.checked = isFilter ? !count : count > 0 && count === boxes.length;
+            caption.textContent = !count ? caption.dataset.empty
+                : all.checked ? 'Все филиалы' : 'Выбрано: ' + count;
+        }
+        function set(ids) {
+            boxes.forEach(box => { box.checked = ids.includes(box.value); });
+            sync();
+        }
+        menu.querySelectorAll('button[data-ids]').forEach(btn => {
+            btn.onclick = () => {
+                set(btn.dataset.ids.split(','));
+                onChange();
+            };
         });
+        menu.onchange = event => {
+            if (event.target === all) boxes.forEach(box => { box.checked = !isFilter && all.checked; });
+            sync();
+            onChange();
+        };
+        sync();
+        return {set, values};
     }
 
     const people = new Map(employeeChoices.map(([, emp]) => [emp.employee_id, emp.name]));
@@ -85,7 +102,6 @@
         const input = picker.querySelector('input[type=search]');
         filters[key] = list;
         checks(list, choices);
-        if (key === 'branches') groupButtons(picker.querySelector('.dp-groups'), list);
         input.oninput = () => search(list, input.value);
         picker.querySelector('.dp-clear').onclick = () => {
             checkboxes(list).forEach(box => { box.checked = false; });
@@ -105,11 +121,10 @@
         list.onchange = () => {
             const values = selected(list);
             summary.textContent = summary.dataset.title + (values.length ? ' · ' + values.length : '');
-            if (key === 'branches') updateGroups(picker, values.map(Number));
             refresh();
         };
     }
-    setupFilter('branches', branchLabels);
+    const filterBranches = branchPicker('filter-branches', branchLabels, true, refresh);
     setupFilter('roles', roles);
     setupFilter('people', [...people].sort((a,b) => a[1].localeCompare(b[1], 'ru')));
     document.addEventListener('click', e => {
@@ -122,6 +137,7 @@
     });
     $('dp-from').onchange = $('dp-until').onchange = refresh;
     $('dp-reset').onclick = () => {
+        filterBranches.set([]);
         $('dp-from').value = $('dp-until').value = '';
         document.querySelectorAll('.dp-picker .dp-clear').forEach(btn => btn.click());
     };
@@ -134,7 +150,7 @@
             && !personal.has([item.day,item.branch_id,key].join('/'));
     }
     function filtered(personal) {
-        const bids = new Set(selected(filters.branches).map(Number));
+        const bids = new Set(filterBranches.values().map(Number));
         const codes = new Set(selected(filters.roles));
         const ids = new Set(selected(filters.people).map(Number));
         const from = $('dp-from').value, until = $('dp-until').value;
@@ -212,11 +228,9 @@
         return [dateLabel(item.day), item.branch, item.name || 'Вся роль', nameFor(item.role)].join(' · ');
     }
 
-    checks($('dp-branches'), branches);
-    groupButtons($('dp-group-buttons'), $('dp-branches'));
+    const formBranches = branchPicker('dp-branches', branches, false, () => updateTargets(true));
     function updateTargets(keep) {
         const bids = branchIds();
-        updateGroups($('dp-group-buttons'), bids);
         const byPerson = $('dp-by-person').checked;
         const choices = byPerson ? employeeChoices
             .filter(([,emp]) => emp.branches.some(b => bids.includes(b)))
@@ -233,11 +247,6 @@
         const count = keys.reduce((sum,k) => sum + bids.filter(b => !employees[k] || employees[k].branches.includes(b)).length, 0);
         $('dp-selection').textContent = 'Филиалов выбрано — ' + bids.length + ' · Назначений — ' + count;
     }
-    $('dp-branches').onchange = () => updateTargets(true);
-    $('dp-clear-branches').onclick = () => {
-        checkboxes($('dp-branches')).forEach(box => { box.checked = false; });
-        updateTargets(false);
-    };
     $('dp-targets').onchange = showSelection;
     $('dp-by-person').onchange = $('dp-by-role').onchange = () => {
         $('dp-search').value = '';
@@ -261,8 +270,7 @@
             $('dp-km').checked = item.multiply_km;
             $('dp-orders').checked = item.multiply_orders;
         } else {
-            const chosen = selected(filters.branches);
-            checkboxes($('dp-branches')).forEach(box => { box.checked = chosen.includes(box.value); });
+            formBranches.set(filterBranches.values());
             if ($('dp-from').value && $('dp-from').value === $('dp-until').value) $('dp-day').value = $('dp-from').value;
             updateTargets(false);
         }
