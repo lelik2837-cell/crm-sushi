@@ -107,10 +107,10 @@ body:has(#dp-dialog[open]) {overflow:hidden}
                 </div>
                 <div class="dp-section">
                     <div class="btn-group w-100 mb-2" role="group" aria-label="Кому назначить">
-                        <input type="radio" name="mode" class="btn-check" id="dp-by-person" checked>
-                        <label class="btn btn-outline-secondary" for="dp-by-person">Сотрудники</label>
-                        <input type="radio" name="mode" class="btn-check" id="dp-by-role">
+                        <input type="radio" name="mode" class="btn-check" id="dp-by-role" checked>
                         <label class="btn btn-outline-secondary" for="dp-by-role">Вся роль</label>
+                        <input type="radio" name="mode" class="btn-check" id="dp-by-person">
+                        <label class="btn btn-outline-secondary" for="dp-by-person">Сотрудники</label>
                     </div>
                     <input type="search" id="dp-search" class="form-control form-control-sm mb-2" placeholder="Поиск по имени и роли" aria-label="Поиск по имени и роли">
                     <div id="dp-targets" class="dp-checks"></div>
