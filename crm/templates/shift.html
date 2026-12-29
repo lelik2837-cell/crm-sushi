@@ -70,6 +70,11 @@
   .staff-row { padding: 7px 0; border-bottom: 1px solid #f3f4f6; min-width: 0; }
   .staff-row:last-of-type { border-bottom: none; }
   .staff-row .sf-name, .courier-row .sf-name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .sf-name { display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; min-height: 28px; padding: 5px 8px; }
+  .courier-row .sf-name { padding-left: 4px; }
+  .sf-factor { color: #dc2626; font-weight: 800; flex: none; }
+  .sf-factor:empty { display: none; }
+  .sf-full-name { overflow-wrap: anywhere; line-height: 1.25; }
   .col-label { font-size: 10px; color: #9ca3af; font-weight: 700; text-transform: uppercase; letter-spacing: .3px; }
   .staff-del { width: 28px; height: 28px; border-radius: 6px; background: #fee2e2; color: #ef4444; border: none; font-size: 13px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
   .paid-select { width: 100%; padding: 4px 2px; text-align: center; border-radius: 7px; font-size: 11px; font-weight: 700; border: none; cursor: pointer; appearance: none; transition: all .15s; height: 28px; box-sizing: border-box; }
@@ -169,12 +174,15 @@
   input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
   input[type=number] { -moz-appearance: textfield; }
 
+  @media (max-width: 1399px) {
+    .courier-header-row, .courier-row, .route-grid-row { grid-template-columns: minmax(150px, 2fr) 52px 52px 46px 44px 56px 104px 72px 41px 28px; gap: 4px; }
+  }
   @media (max-width: 900px) {
     .grid-main { grid-template-columns: 1fr; }
     .page-body { padding: 14px 12px; }
     .page-body > div:first-child { grid-template-columns: 1fr !important; }
-    .staff-header-row, .staff-row { grid-template-columns: 2fr 52px 52px 44px 90px 72px 48px 24px; gap: 4px; }
-    .courier-header-row, .courier-row, .route-grid-row { grid-template-columns: 2fr 52px 52px 44px 46px 46px 90px 60px 40px 24px; gap: 4px; }
+    .staff-header-row, .staff-row { grid-template-columns: minmax(130px, 2fr) 52px 52px 44px 100px 54px 72px 41px 28px; gap: 4px; }
+    .courier-header-row, .courier-row, .route-grid-row { grid-template-columns: minmax(150px, 2fr) 52px 52px 44px 44px 56px 100px 60px 40px 28px; gap: 4px; }
   }
 </style>
 
@@ -641,10 +649,10 @@
 <!-- ══════════ RIGHT: СОТРУДНИКИ ══════════ -->
 <div class="col-right">
 
-  <div id="day-pay-info" class="s-card" style="display:none;padding:12px 16px;font-size:13px">
-    <strong>Коэффициенты на {{ shift.date | datefmt }}</strong>
-    <div id="day-pay-lines" style="color:#475569;margin-top:4px"></div>
-  </div>
+  {% macro staff_name(s) %}
+    <span class="sf-factor"></span>
+    <span class="sf-full-name" title="{{ s.full_name_snapshot }}">{{ s.full_name_snapshot }}</span>
+  {% endmacro %}
 
   {# Макрос: повторяющаяся строка сотрудника кухни #}
   {% macro staff_row_tpl(s) %}
@@ -654,7 +662,7 @@
       data-rate="{{ s.rate_snapshot }}" data-rate-km="{{ s.rate_per_km_snapshot }}" data-rate-ord="{{ s.rate_per_order_snapshot }}"
       data-name="{{ s.full_name_snapshot }}" data-role="{{ s.role_snapshot }}"
       data-auto-bonus="{{ (s.auto_bonus or 0)|int }}" data-base="{{ s.base_pay or 0 }}" data-total="{{ s.total_amount or 0 }}">
-      <div class="field-input-sm sf-name" style="font-size:12px; padding:5px 8px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; height:28px; box-sizing:border-box; display:flex; align-items:center;">{{ s.full_name_snapshot }}</div>
+      <div class="field-input-sm sf-name">{{ staff_name(s) }}</div>
       <input type="text" class="mini-input time-inp sf-start" value="{{ s.shift_start or '' }}" placeholder="--:--" maxlength="5" oninput="onTimeInput(this)" {% if not can_edit %}disabled{% endif %}>
       <input type="text" class="mini-input time-inp sf-end"   value="{{ s.shift_end   or '' }}" placeholder="--:--" maxlength="5" oninput="onTimeInput(this)" {% if not can_edit %}disabled{% endif %}>
       <div class="field-calc sf-hours">{{ s.hours_worked or 0 }} ч</div>
@@ -767,11 +775,11 @@
           data-rate="{{ s.rate_snapshot }}" data-rate-km="{{ s.rate_per_km_snapshot }}" data-rate-ord="{{ s.rate_per_order_snapshot }}"
           data-name="{{ s.full_name_snapshot }}" data-role="{{ s.role_snapshot }}"
           data-auto-bonus="{{ (s.auto_bonus or 0)|int }}" data-base="{{ s.base_pay or 0 }}" data-total="{{ s.total_amount or 0 }}">
-          <div class="field-input-sm sf-name" style="font-size:12px; padding:5px 8px 5px 4px; font-weight:600; height:28px; box-sizing:border-box; display:flex; align-items:center; gap:5px;">
+          <div class="field-input-sm sf-name">
             <button type="button" class="route-toggle-btn" onclick="toggleRoutePanel(this)" title="Маршруты курьера">
               <i class="bi bi-chevron-down"></i>
             </button>
-            <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{{ s.full_name_snapshot }}</span>
+            {{ staff_name(s) }}
           </div>
           <input type="text" class="mini-input time-inp sf-start" value="{{ s.shift_start or '' }}" placeholder="--:--" maxlength="5" oninput="onTimeInput(this)" {% if not can_edit %}disabled{% endif %}>
           <input type="text" class="mini-input time-inp sf-end"   value="{{ s.shift_end   or '' }}" placeholder="--:--" maxlength="5" oninput="onTimeInput(this)" {% if not can_edit %}disabled{% endif %}>
@@ -1021,24 +1029,16 @@ const IS_OWNER = {{ 'true' if is_owner else 'false' }};
 const SHIFT_WEEKDAY = {{ shift_weekday }};  // 0=Пн, 4=Пт, 5=Сб
 const BONUS_RULES = {{ bonus_rules_list | tojson }};
 const DAY_PAY_RULES = new Map(Object.entries({{ pay_rules | tojson }}));
-const DAY_PAY_LABELS = {{ role_labels | tojson }};
 
-function showDayPay() {
-  const lines = document.getElementById('day-pay-lines');
-  lines.replaceChildren();
-  DAY_PAY_RULES.forEach(rule => {
-    const role = rule.role;
-    const prefix = rule.employee_name ? rule.employee_name + ' · ' : '';
-    const parts = ['часы'];
-    if (rule.multiply_km) parts.push('километры');
-    if (rule.multiply_orders) parts.push('заказы');
-    const line = document.createElement('div');
-    line.textContent = prefix + (DAY_PAY_LABELS[role] || role) + ' ×' + String(rule.factor).replace('.', ',') + ' · ' + parts.join(', ');
-    lines.appendChild(line);
-  });
-  document.getElementById('day-pay-info').style.display = DAY_PAY_RULES.size ? 'block' : 'none';
+function dayPayRule(row) {
+  return DAY_PAY_RULES.get(row.dataset.employeeId + ':' + row.dataset.role)
+      || DAY_PAY_RULES.get(row.dataset.role);
 }
-showDayPay();
+
+function showDayPay(row) {
+  const factor = dayPayRule(row)?.factor;
+  row.querySelector('.sf-factor').textContent = factor > 1 ? String(factor).replace('.', ',') + 'х' : '';
+}
 const EXPENSE_CATS_GROUPS = {{ expense_cats_groups | tojson }};
 function getFirstCatCode() {
   if (!EXPENSE_CATS_GROUPS.length) return 'other';
@@ -1483,8 +1483,7 @@ function calcStaffTotal(row) {
     return {base: Number(row.dataset.base), total: Number(row.dataset.total),
             autoBonus: Number(row.dataset.autoBonus)};
   }
-  const rule = DAY_PAY_RULES.get(row.dataset.employeeId + ':' + row.dataset.role)
-            || DAY_PAY_RULES.get(row.dataset.role);
+  const rule = dayPayRule(row);
   const rate    = Number(row.dataset.rate) * (rule?.factor ?? 1);
   const rateKm  = Number(row.dataset.rateKm) * (rule?.multiply_km ? rule.factor : 1);
   const rateOrd = Number(row.dataset.rateOrd) * (rule?.multiply_orders ? rule.factor : 1);
@@ -1999,6 +1998,7 @@ function applyAutoBonuses(bonuses) {
     const personalKey = row.dataset.employeeId + ':' + row.dataset.role;
     if (b.personal_rule) DAY_PAY_RULES.set(personalKey, b.personal_rule);
     else DAY_PAY_RULES.delete(personalKey);
+    showDayPay(row);
     row.dataset.autoBonus = b.auto_bonus || 0;
     const ab = Math.round(b.auto_bonus || 0);
     const abEl = row.querySelector('.sf-auto-bonus');
@@ -2006,7 +2006,6 @@ function applyAutoBonuses(bonuses) {
     const totalEl = row.querySelector('.sf-total');
     if (totalEl) totalEl.textContent = Math.round(b.total_amount) + ' ₽';
   });
-  showDayPay();
   updateKassa();
 }
 
@@ -2068,7 +2067,10 @@ function updateBonusHints() {
 }
 
 // init
-document.querySelectorAll('.staff-row[data-id], .courier-row[data-id]').forEach(row => calcStaffTotal(row));
+document.querySelectorAll('.staff-row[data-id], .courier-row[data-id]').forEach(row => {
+  showDayPay(row);
+  calcStaffTotal(row);
+});
 updateKassa();
 updateBonusHints();
 

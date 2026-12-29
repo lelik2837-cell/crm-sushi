@@ -92,7 +92,11 @@ class DayPayTests(unittest.TestCase):
             row = self.row(self.add(role, shift))
             self.assertEqual(row['base_pay'], expected)
             self.assertEqual(row['rate_snapshot'], 100)
-        self.assertIn('day-pay-info', self.client.get(f'/shift/{self.shift}').get_data(as_text=True))
+        html = self.client.get(f'/shift/{self.shift}').get_data(as_text=True)
+        self.assertNotIn('day-pay-info', html)
+        self.assertNotIn('Коэффициенты на ', html)
+        self.assertEqual(html.count('class="sf-factor"'), 3)
+        self.assertEqual(html.count('class="sf-full-name"'), 3)
 
     def test_change_remove_and_repeat_save(self):
         sid = self.add(bonus_amount=35, penalty_amount=10)
