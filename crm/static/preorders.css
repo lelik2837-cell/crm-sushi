@@ -28,7 +28,8 @@
 .po-date, .po-only { display: flex; align-items: center; gap: 6px; }
 .po-date .btn { padding: 9px; }
 .po-only { cursor: pointer; height: 38px; font-size: 13px; color: var(--sn-ink); }
-.po-report .sn-stat strong { overflow-wrap: anywhere; }
+.po-report .sn-stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.po-report .sn-stat strong { font-size: clamp(18px, 2.1vw, 29px); overflow-wrap: anywhere; }
 .po-chart { padding-bottom: 44px; }
 .po-report .sn-panel-title p { font-size: 12px; }
 .po-chart .sn-panel-title { flex-wrap: wrap; gap: 10px; }
@@ -54,12 +55,14 @@
 .po-report .po-total, .po-day-total { font-weight: 650; }
 .po-report .sn-table .po-day-total > * { color: #b1324a; background: #fdf4f6; }
 @media (max-width: 1130px) {
+    .po-report .sn-stat { padding: 14px; }
     .po-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
     .po-date input.form-control { flex: 1; min-width: 0; }
     .po-filters .btn-primary { width: 100%; }
 }
 @media (max-width: 850px) {
     .po-report .sn-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .po-report .sn-stat:last-child { grid-column: 1 / -1; }
     .po-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 600px) {

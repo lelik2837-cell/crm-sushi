@@ -12,6 +12,7 @@ import sys
 import logging
 import smtplib
 import secrets
+from decimal import Decimal, ROUND_HALF_UP
 from html import unescape
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -19955,9 +19956,16 @@ def preorders_report():
 
     metric = 'count' if request.args.get('metric') == 'count' else 'amount'
     peak_hour = max(hours, key=lambda h: hours[h][metric])
+    average_check = None
+    if total['count']:
+        revenue = Decimal(str(round(total['amount'], 2)))
+        average_check = (revenue / total['count']).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    # Нулевые филиалы остаются в таблице и общих итогах, но не влияют на шкалу карточек.
+    chart_branches = [b for b in columns if round(total['branches'][b['id']]['amount'], 2) != 0]
     # Общая шкала мини-графиков позволяет сравнивать филиалы по высоте столбцов.
-    branch_max = max((cell[metric] for row in hours.values() for cell in row['branches'].values()), default=0)
+    branch_max = max((row['branches'][b['id']][metric] for row in hours.values() for b in chart_branches), default=0)
     return render_template('preorders_report.html', day=day, time_by=time_by, order_type=order_type,
+                           average_check=average_check, chart_branches=chart_branches,
                            metric=metric, peak_hour=peak_hour, branch_max=branch_max,
                            preorder_only=preorder_only, branches=branches, branch_groups=groups,
                            selected_ids=[str(b['id']) for b in selected] if requested else [],

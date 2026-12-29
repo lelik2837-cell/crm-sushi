@@ -3,7 +3,7 @@
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='senler.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='senler-overview.css') }}">
-<link rel="stylesheet" href="{{ url_for('static', filename='preorders.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='preorders.css', v=2) }}">
 <section class="sn-app po-report">
     <header class="sn-header">
         <div>
@@ -66,7 +66,8 @@
             ('Выручка' if revenue else 'Всего заказов', value(total[metric]), 'wallet2' if revenue else 'receipt'),
             ('Доставка', value(total.delivery_amount if revenue else total.delivery), 'truck'),
             ('Самовывоз', value(total.pickup_amount if revenue else total.pickup), 'bag-check'),
-            ('Всего заказов' if revenue else 'Выручка', total.count if revenue else total.amount|money_cents ~ ' ₽', 'receipt' if revenue else 'wallet2')] %}
+            ('Всего заказов' if revenue else 'Выручка', total.count if revenue else total.amount|money_cents ~ ' ₽', 'receipt' if revenue else 'wallet2'),
+            ('Средний чек', average_check|money_cents ~ ' ₽' if average_check is not none else '—', 'calculator')] %}
         <div class="sn-stat">
             <div class="sn-stat-label">{{ title }}<i class="bi bi-{{ icon }}"></i></div>
             <strong>{{ number }}</strong>
@@ -103,9 +104,9 @@
         </div>
         {{ bars(peak) }}
     </div>
-    {% if columns|length > 1 %}
+    {% if columns|length > 1 and chart_branches %}
     <div class="po-branches">
-        {% for branch in columns %}
+        {% for branch in chart_branches %}
         {% set summary = total.branches[branch.id] %}
         <section class="sn-panel po-chart po-mini {{ 'po-money' if revenue }}">
             <div class="sn-panel-title">

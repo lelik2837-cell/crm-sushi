@@ -41,6 +41,9 @@ class PreordersReportTests(unittest.TestCase):
                 ('6', cls.a, '2026-12-22 09:10:00', '2026-12-22 09:59:59', 999, 'Доставка', None),
                 ('7', cls.a, '2026-12-22 00:00:00', '2026-12-22 00:00:00', 999, 'Доставка', None),
                 ('5', None, '2026-12-22 10:00:00', '2026-12-22 16:00:00', 250, 'Доставка', None),
+                ('8', cls.c, '2026-12-24 10:00:00', '2026-12-24 10:00:00', 0, 'Доставка', None),
+                ('9', cls.c, '2026-12-24 10:05:00', '2026-12-24 10:05:00', 0, 'Доставка', None),
+                ('10', cls.a, '2026-12-24 11:00:00', '2026-12-24 11:00:00', 600, 'Доставка', None),
             ])
             conn.commit()
 
@@ -82,13 +85,36 @@ class PreordersReportTests(unittest.TestCase):
         self.assertEqual(report['peak_hour'], 23)
         self.assertEqual(report['total']['delivery_amount'], 640.25)
         self.assertEqual(report['total']['pickup_amount'], 320)
-        self.assertEqual(report['html'].count('po-chart po-mini'), 3)
-        self.assertEqual(report['html'].count('class="sn-subscriber-bar-col"'), 4 * 14)
+        self.assertEqual(report['html'].count('po-chart po-mini'), 2)
+        self.assertEqual(report['html'].count('class="sn-subscriber-bar-col"'), 3 * 14)
+        self.assertNotIn('<h3>Без заказов</h3>', report['html'])
+        self.assertIn('<th scope="col">Без заказов</th>', report['html'])
         self.assertNotIn('09:00', report['html'])
         counts = self.report(metric='count', branch_ids=[self.a, self.b])
         self.assertEqual(counts['peak_hour'], 10)
         self.assertIn('Пик в 10:00 · 2 заказа', counts['html'])
         self.assertNotIn('po-chart po-mini', self.report(branch_ids=self.a)['html'])
+
+    def test_average_check_uses_filtered_revenue_and_count(self):
+        for metric in ('amount', 'count'):
+            html = self.report(metric=metric, branch_ids=[self.a, self.b])['html']
+            self.assertIn('Средний чек', html)
+            self.assertIn('<strong>320,08 ₽</strong>', html)
+        self.assertIn('<strong>320,13 ₽</strong>', self.report(branch_ids=self.a)['html'])
+        self.assertIn('<strong>235,13 ₽</strong>', self.report(branch_ids=[self.a, self.b], preorder='1')['html'])
+        self.assertIn('<strong>—</strong>', self.report(date='2027-01-01')['html'])
+
+    def test_zero_revenue_hides_only_branch_charts(self):
+        for metric in ('amount', 'count'):
+            report = self.report(date='2026-12-24', metric=metric, branch_ids=[self.a, self.c])
+            self.assertEqual(report['html'].count('po-chart po-mini'), 1)
+            self.assertEqual(report['branch_max'], 1 if metric == 'count' else 600)
+            self.assertEqual(report['total']['count'], 3)
+            self.assertIn('<strong>200 ₽</strong>', report['html'])
+            zero = self.report(date='2026-12-24', metric=metric, branch_ids=[self.b, self.c])
+            self.assertNotIn('class="po-branches"', zero['html'])
+            self.assertEqual(zero['average_check'], 0)
+            self.assertEqual(zero['total']['count'], 2)
 
     def test_receipt_date_and_type_filters(self):
         report = self.report(branch_ids=[self.a, self.b], time_by='received', type='delivery')
