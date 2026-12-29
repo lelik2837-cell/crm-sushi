@@ -242,3 +242,32 @@ class DayPayTests(unittest.TestCase):
         response = self.save({'courier': rule(3)}, previous={})
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.row(self.add())['base_pay'], 1000)
+
+    def test_bonus_pages_skip_unrelated_queries(self):
+        get_db = self.module.get_db
+        queries = []
+
+        def traced_db():
+            db = get_db()
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch.object(self.module, 'get_db', traced_db):
+            for section, unused in [('', 'day_pay_rules'), ('&section=double', 'bonus_rules')]:
+                with self.subTest(section=section):
+                    queries.clear()
+                    response = self.client.get('/settings?tab=bonuses' + section)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertNotIn('flatpickr', response.get_data(as_text=True))
+                    sql = ' '.join(queries).lower()
+                    for name in ('api_', 'rate_template', 'user_dashboard', 'expense_categories', unused):
+                        self.assertNotIn(name, sql)
+
+    def test_other_settings_keep_their_templates(self):
+        for tab in ('rates', 'categories', 'dashboard', 'api', 'salary_payouts', 'roles'):
+            with self.subTest(tab=tab):
+                response = self.client.get('/settings?tab=' + tab)
+                self.assertEqual(response.status_code, 200)
+                html = response.get_data(as_text=True)
+                self.assertIn('flatpickr.min.js', html)
+                self.assertNotIn('id="editRuleModal"', html)

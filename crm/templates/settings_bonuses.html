@@ -1,0 +1,323 @@
+{% extends 'base.html' %}
+{% set skip_flatpickr = true %}
+{% block title %}Настройки — Премии{% endblock %}
+{% block content %}
+{# Мультивыбор филиалов с быстрым выбором по группам (для правил премий — раньше
+   можно было указать только один конкретный филиал или "все"). #}
+{% macro branch_picker(prefix, current_ids=[]) %}
+<div class="dropdown">
+    <button type="button" class="btn btn-outline-secondary w-100 text-start d-flex justify-content-between align-items-center"
+            id="{{ prefix }}BranchBtn" data-bs-toggle="dropdown" data-bs-auto-close="outside">
+        <span id="{{ prefix }}BranchLabel">Все филиалы</span>
+        <i class="bi bi-chevron-down small"></i>
+    </button>
+    <div class="dropdown-menu p-2 shadow w-100" style="max-height:320px;overflow-y:auto;">
+        {% if branch_groups_for_rates %}
+        <div class="text-muted px-1 mb-1" style="font-size:0.7rem;font-weight:700;letter-spacing:.5px;">ГРУППЫ</div>
+        <div class="d-flex flex-wrap gap-1 mb-2">
+            {% for g in branch_groups_for_rates %}
+            <button type="button" class="btn btn-sm btn-outline-primary px-2 py-0 {{ prefix }}-group-btn"
+                    data-ids="{{ g.branch_ids | tojson | e }}"
+                    style="font-size:11px;border-radius:20px;">
+                {{ g.abbr or g.name }}
+            </button>
+            {% endfor %}
+        </div>
+        <hr class="my-1">
+        {% endif %}
+        {% for b in branches %}
+        <div class="form-check {{ prefix }}-branch-item">
+            <input class="form-check-input {{ prefix }}-branch-cb" type="checkbox"
+                   name="branch_ids" value="{{ b.id }}" id="{{ prefix }}Br{{ b.id }}"
+                   {% if b.id in current_ids %}checked{% endif %}>
+            <label class="form-check-label w-100" for="{{ prefix }}Br{{ b.id }}" style="cursor:pointer">{{ b.name }}</label>
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% endmacro %}
+
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <h4 class="fw-bold mb-0"><i class="bi bi-gear"></i> Премии</h4>
+</div>
+<div>
+    <nav class="nav nav-tabs mb-4" aria-label="Виды премий">
+        <a class="nav-link {{ 'active' if not double_pay }}" href="{{ url_for('settings', tab='bonuses') }}">Премия от выручки</a>
+        <a class="nav-link {{ 'active' if double_pay }}" href="{{ url_for('settings', tab='bonuses', section='double') }}">Двойная оплата</a>
+    </nav>
+    {% if double_pay %}
+        {% include '_day_pay.html' %}
+    {% else %}<div>
+        <div class="alert alert-info mb-4">
+            <i class="bi bi-info-circle me-1"></i>
+            <strong>Как работает:</strong> если ФОТ (базовая оплата) роли составляет <strong>меньше указанного %</strong>
+            от выручки смены — всем сотрудникам этой роли начисляется премия в размере указанного % от выручки,
+            распределённая пропорционально отработанным часам. Расчёт происходит автоматически при сохранении выручки и часов.
+        </div>
+        <div class="row g-4">
+            <div class="col-md-5">
+                <div class="card">
+                    <div class="card-header bg-light fw-bold">
+                        <i class="bi bi-plus-circle"></i> Добавить правило
+                    </div>
+                    <div class="card-body">
+                        <form method="POST" action="{{ url_for('add_bonus_rule') }}">
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Категория (роль)</label>
+                                <select name="role" class="form-select" required>
+                                    {% for code, label in role_labels.items() %}
+                                    <option value="{{ code }}">{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Филиал(ы)</label>
+                                {{ branch_picker('addBonus') }}
+                                <div class="form-text">Ничего не выбрано — правило применяется на всех филиалах. Кнопки групп сверху выбирают сразу все филиалы группы.</div>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Порог ФОТ (%)</label>
+                                <div class="input-group">
+                                    <span class="input-group-text">ФОТ &lt;</span>
+                                    <input type="number" name="threshold_pct" class="form-control" step="0.1" min="0" max="100" placeholder="10" required>
+                                    <span class="input-group-text">%</span>
+                                </div>
+                                <div class="form-text">Если доля ФОТ роли в выручке ниже этого значения — начисляется премия</div>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label fw-semibold">Размер премии (%)</label>
+                                <div class="input-group">
+                                    <input type="number" name="bonus_pct" class="form-control" step="0.1" min="0" max="100" placeholder="1" required>
+                                    <span class="input-group-text">% от выручки</span>
+                                </div>
+                                <div class="form-text">Сумма премии = выручка × этот % , делится по часам</div>
+                            </div>
+                            <button type="submit" class="btn btn-primary w-100">
+                                <i class="bi bi-plus"></i> Добавить правило
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-7">
+                <div class="card">
+                    <div class="card-header bg-light fw-bold d-flex align-items-center gap-2 flex-wrap">
+                        <span><i class="bi bi-list-check"></i> Правила премирования</span>
+                        <div class="d-flex gap-2 ms-auto">
+                            <select id="filter-role" class="form-select form-select-sm" style="width:auto;" onchange="filterBonusRules()">
+                                <option value="">Все роли</option>
+                                {% for code, label in role_labels.items() %}
+                                <option value="{{ code }}">{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                            <select id="filter-branch" class="form-select form-select-sm" style="width:auto;" onchange="filterBonusRules()">
+                                <option value="">Все филиалы</option>
+                                {% for b in branches %}
+                                <option value="{{ b.id }}">{{ b.name }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+                    </div>
+                    {% if bonus_rules %}
+                    <div class="table-responsive">
+                        <table class="table table-sm mb-0">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Роль</th>
+                                    <th>Условие</th>
+                                    <th>Размер</th>
+                                    <th class="text-center">Статус</th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                            {% set ns = namespace(prev_branch='__none__') %}
+                            {% for r in bonus_rules %}
+                            {% set cur_branch = r.branch_label %}
+                            {% if cur_branch != ns.prev_branch %}
+                            {% set ns.prev_branch = cur_branch %}
+                            <tr class="branch-separator" data-branch="{{ cur_branch }}">
+                                <td colspan="5" class="py-1 px-3"
+                                    style="background:#f0f2f7; font-size:11px; font-weight:700; color:#6b7280; text-transform:uppercase; letter-spacing:.5px;">
+                                    <i class="bi bi-shop me-1"></i>{{ cur_branch }}
+                                </td>
+                            </tr>
+                            {% endif %}
+                            <tr class="bonus-rule-row {% if not r.is_active %}opacity-50{% endif %}"
+                                data-role="{{ r.role }}" data-branch="{{ r.branch_ids|join(',') }}">
+                                <td class="fw-semibold">{{ role_labels.get(r.role, r.role) }}</td>
+                                <td>ФОТ &lt; <strong>{{ r.threshold_pct }}%</strong></td>
+                                <td><span class="badge bg-success">+{{ r.bonus_pct }}% выручки</span></td>
+                                <td class="text-center">
+                                    {% if r.is_active %}<span class="badge bg-success">Активно</span>
+                                    {% else %}<span class="badge bg-secondary">Отключено</span>{% endif %}
+                                </td>
+                                <td class="text-end">
+                                    <button class="btn btn-sm btn-outline-primary" title="Редактировать"
+                                        onclick="openEditRule({{ r.id }}, '{{ r.role }}', {{ r.branch_ids|tojson }}, {{ r.threshold_pct }}, {{ r.bonus_pct }})">
+                                        <i class="bi bi-pencil"></i>
+                                    </button>
+                                    <form method="POST" action="{{ url_for('toggle_bonus_rule', rule_id=r.id) }}" class="d-inline">
+                                        <button class="btn btn-sm btn-outline-secondary" title="Вкл/Выкл">
+                                            <i class="bi bi-{% if r.is_active %}eye-slash{% else %}eye{% endif %}"></i>
+                                        </button>
+                                    </form>
+                                    <form method="POST" action="{{ url_for('delete_bonus_rule', rule_id=r.id) }}" class="d-inline"
+                                          onsubmit="return confirm('Удалить правило?')">
+                                        <button class="btn btn-sm btn-outline-danger">
+                                            <i class="bi bi-trash"></i>
+                                        </button>
+                                    </form>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% else %}
+                    <div class="card-body text-center text-muted py-4">
+                        <i class="bi bi-inbox fs-2 d-block mb-2 opacity-25"></i>
+                        Правил нет. Добавьте первое правило слева.
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    {% endif %}
+</div>
+
+{% if not double_pay %}
+<!-- Modal: редактировать правило премирования -->
+<div class="modal fade" id="editRuleModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-pencil me-2"></i>Редактировать правило</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="editRuleForm" method="POST">
+                <div class="modal-body">
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Категория (роль)</label>
+                        <select name="role" id="edit-role" class="form-select" required>
+                            {% for code, label in role_labels.items() %}
+                            <option value="{{ code }}">{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Филиал(ы)</label>
+                        {{ branch_picker('editBonus') }}
+                        <div class="form-text">Ничего не выбрано — правило применяется на всех филиалах.</div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Порог ФОТ (%)</label>
+                        <div class="input-group">
+                            <span class="input-group-text">ФОТ &lt;</span>
+                            <input type="number" name="threshold_pct" id="edit-threshold" class="form-control" step="0.1" min="0" max="100" required>
+                            <span class="input-group-text">%</span>
+                        </div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Размер премии (%)</label>
+                        <div class="input-group">
+                            <input type="number" name="bonus_pct" id="edit-bonus" class="form-control" step="0.1" min="0" max="100" required>
+                            <span class="input-group-text">% от выручки</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Отмена</button>
+                    <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg me-1"></i>Сохранить</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if not double_pay %}
+<script>
+function openEditRule(id, role, branchIds, threshold, bonus) {
+    document.getElementById('editRuleForm').action = '/bonus_rules/' + id + '/edit';
+    document.getElementById('edit-role').value = role;
+    document.querySelectorAll('.editBonus-branch-cb').forEach(function(cb) {
+        cb.checked = branchIds.indexOf(parseInt(cb.value)) !== -1;
+    });
+    if (window._branchPickerUpdaters && window._branchPickerUpdaters.editBonus) {
+        window._branchPickerUpdaters.editBonus();
+    }
+    document.getElementById('edit-threshold').value = threshold;
+    document.getElementById('edit-bonus').value = bonus;
+    new bootstrap.Modal(document.getElementById('editRuleModal')).show();
+}
+
+// ── Мультивыбор филиалов (кнопка + чекбоксы + группы) для правил премий ─────
+function initBranchPicker(prefix) {
+    var cbs    = document.querySelectorAll('.' + prefix + '-branch-cb');
+    var label  = document.getElementById(prefix + 'BranchLabel');
+    var groups = document.querySelectorAll('.' + prefix + '-group-btn');
+
+    function updateLabel() {
+        var checked = Array.from(cbs).filter(function(c){ return c.checked; });
+        if (!checked.length) { label.textContent = 'Все филиалы'; return; }
+        label.textContent = checked.map(function(c){
+            return c.closest('.' + prefix + '-branch-item').querySelector('label').textContent.trim();
+        }).join(', ');
+    }
+
+    cbs.forEach(function(cb){ cb.addEventListener('change', updateLabel); });
+
+    groups.forEach(function(btn) {
+        btn.addEventListener('click', function() {
+            var ids = JSON.parse(this.dataset.ids);
+            cbs.forEach(function(cb){ cb.checked = ids.indexOf(parseInt(cb.value)) !== -1; });
+            updateLabel();
+        });
+    });
+
+    window._branchPickerUpdaters = window._branchPickerUpdaters || {};
+    window._branchPickerUpdaters[prefix] = updateLabel;
+    updateLabel();
+}
+initBranchPicker('addBonus');
+initBranchPicker('editBonus');
+
+function filterBonusRules() {
+    var role = document.getElementById('filter-role').value;
+    var branch = document.getElementById('filter-branch').value;
+
+    var rows = document.querySelectorAll('.bonus-rule-row');
+    rows.forEach(function(row) {
+        var rRole = row.dataset.role || '';
+        var rBranchIds = (row.dataset.branch || '').split(',').filter(Boolean);
+        var show = (!role || rRole === role) && (!branch || rBranchIds.indexOf(branch) !== -1);
+        row.style.display = show ? '' : 'none';
+    });
+
+    // Hide branch separator if all its data rows are hidden
+    var separators = document.querySelectorAll('.branch-separator');
+    separators.forEach(function(sep) {
+        var sepBranch = sep.dataset.branch || '';
+        // Find next separator or end of table
+        var next = sep.nextElementSibling;
+        var hasVisible = false;
+        while (next && !next.classList.contains('branch-separator')) {
+            if (next.classList.contains('bonus-rule-row') && next.style.display !== 'none') {
+                hasVisible = true;
+                break;
+            }
+            next = next.nextElementSibling;
+        }
+        sep.style.display = hasVisible ? '' : 'none';
+    });
+}
+</script>
+{% endif %}
+{% endblock %}

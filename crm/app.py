@@ -8662,6 +8662,48 @@ _SETTINGS_TAB_PERM = {
 }
 
 
+def _bonus_settings(conn):
+    # Не загружаем на каждый клик по календарю журналы интеграций и остальные вкладки.
+    branches = conn.execute('SELECT id, name FROM branches WHERE is_active=1 ORDER BY name').fetchall()
+    if request.args.get('section') == 'double':
+        pay_calendar = day_pay.calendar_context(conn, branches, request.args.get('branch_id', type=int),
+                                                request.args.get('day'))
+        positions = conn.execute('SELECT code, name, is_active FROM positions ORDER BY sort_order, name').fetchall()
+        return render_template('settings_bonuses.html', double_pay=True, branches=branches,
+                               pay_calendar=pay_calendar, today=date.today().isoformat(), positions=positions)
+
+    bonus_rules_raw = conn.execute('SELECT * FROM bonus_rules').fetchall()
+    rule_branch_ids = {}
+    rule_branch_names = {}
+    for row in conn.execute('''
+        SELECT brb.rule_id, b.id AS branch_id, b.name FROM bonus_rule_branches brb
+        JOIN branches b ON b.id = brb.branch_id
+        ORDER BY b.name
+    ''').fetchall():
+        rule_branch_ids.setdefault(row['rule_id'], []).append(row['branch_id'])
+        rule_branch_names.setdefault(row['rule_id'], []).append(row['name'])
+    bonus_rules = []
+    for r in bonus_rules_raw:
+        d = dict(r)
+        d['branch_ids'] = rule_branch_ids.get(r['id'], [])
+        d['branch_label'] = ', '.join(rule_branch_names.get(r['id'], [])) or 'Все филиалы'
+        bonus_rules.append(d)
+    bonus_rules.sort(key=lambda d: (d['branch_label'], d['role'], d['threshold_pct']))
+    groups = {}
+    for row in conn.execute('''
+        SELECT g.id, g.name, g.abbr, b.id AS branch_id
+        FROM branch_groups g
+        LEFT JOIN branch_group_members m ON m.group_id=g.id
+        LEFT JOIN branches b ON b.id=m.branch_id AND b.is_active=1
+        ORDER BY g.sort_order, g.name, b.name
+    '''):
+        group = groups.setdefault(row['id'], dict(name=row['name'], abbr=row['abbr'], branch_ids=[]))
+        if row['branch_id'] is not None:
+            group['branch_ids'].append(row['branch_id'])
+    return render_template('settings_bonuses.html', double_pay=False, branches=branches,
+                           bonus_rules=bonus_rules, role_labels=ROLE_LABELS, branch_groups_for_rates=list(groups.values()))
+
+
 @app.route('/settings')
 @login_required
 def settings():
@@ -8672,6 +8714,8 @@ def settings():
         flash('Доступ запрещён', 'danger')
         return redirect(url_for('dashboard'))
     with get_db() as conn:
+        if tab == 'bonuses':
+            return _bonus_settings(conn)
         exp_cats = conn.execute(
             'SELECT * FROM expense_categories ORDER BY COALESCE(parent_id,id), sort_order, label'
         ).fetchall()
@@ -8682,28 +8726,7 @@ def settings():
         kpi_blocks = conn.execute(
             'SELECT * FROM kpi_blocks ORDER BY sort_order, id'
         ).fetchall()
-        bonus_rules_raw = conn.execute('SELECT * FROM bonus_rules').fetchall()
-        rule_branch_ids = {}
-        rule_branch_names = {}
-        for row in conn.execute('''
-            SELECT brb.rule_id, b.id AS branch_id, b.name FROM bonus_rule_branches brb
-            JOIN branches b ON b.id = brb.branch_id
-            ORDER BY b.name
-        ''').fetchall():
-            rule_branch_ids.setdefault(row['rule_id'], []).append(row['branch_id'])
-            rule_branch_names.setdefault(row['rule_id'], []).append(row['name'])
-        bonus_rules = []
-        for r in bonus_rules_raw:
-            d = dict(r)
-            d['branch_ids'] = rule_branch_ids.get(r['id'], [])
-            d['branch_label'] = ', '.join(rule_branch_names.get(r['id'], [])) or 'Все филиалы'
-            bonus_rules.append(d)
-        bonus_rules.sort(key=lambda d: (d['branch_label'], d['role'], d['threshold_pct']))
         branches = conn.execute('SELECT * FROM branches WHERE is_active=1 ORDER BY name').fetchall()
-        pay_calendar = None
-        if tab == 'bonuses' and request.args.get('section') == 'double':
-            pay_calendar = day_pay.calendar_context(conn, branches, request.args.get('branch_id', type=int),
-                                                    request.args.get('day'))
         rate_templates = conn.execute(
             'SELECT * FROM rate_templates ORDER BY role, name'
         ).fetchall()
@@ -8775,7 +8798,7 @@ def settings():
         exp_cats=exp_cats, exp_cats_parents=exp_cats_parents,
         cat_branches=cat_branches,
         kpi_blocks=kpi_blocks,
-        bonus_rules=bonus_rules, branches=branches, pay_calendar=pay_calendar,
+        branches=branches,
         rate_templates=rate_templates,
         tmpl_branches=tmpl_branches, tmpl_history=tmpl_history,
         api_tokens=api_tokens, api_log=api_log,
