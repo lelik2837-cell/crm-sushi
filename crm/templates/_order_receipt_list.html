@@ -1,6 +1,6 @@
 <div class="receipt-tools">
     <div class="po-switch" role="group" aria-label="Статус заказа">
-        {% for key, label in [('active', 'В работе'), ('transit', 'В пути'), ('done', 'Выполнен')] %}
+        {% for key, label in [('active', 'В работе'), ('prepared', 'Приготовлен'), ('transit', 'В пути'), ('done', 'Выполнен')] %}
         <input type="radio" class="btn-check" name="status" id="status-{{ key }}" value="{{ key }}"
                form="po-filters" {% if state == key %}checked{% endif %}>
         <label class="btn" for="status-{{ key }}">{{ label }} <b data-count="{{ key }}">{{ counts[key] }}</b></label>
@@ -121,6 +121,15 @@
 {% else %}
 <div class="sn-panel sn-empty">
     <i class="bi bi-receipt"></i>
-    <h3>{% if only_cancelled %}Нет чеков, которые нужно убрать{% elif not counts.active and not counts.done and counts.cancelled %}Все заказы отменены{% elif not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif only_unprinted %}Все чеки распечатаны{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
+    <h3>
+        {% if only_cancelled %}Нет чеков, которые нужно убрать
+        {% elif not counts.active and not counts.done and counts.cancelled %}Все заказы отменены
+        {% elif not counts.active and not counts.done %}Заказов по выбранным условиям нет
+        {% elif only_unprinted %}Все чеки распечатаны
+        {% elif state == 'active' %}Все заказы выполнены
+        {% elif state == 'prepared' %}Приготовленных заказов пока нет
+        {% elif state == 'transit' %}Заказов в пути нет
+        {% else %}Выполненных заказов пока нет{% endif %}
+    </h3>
 </div>
 {% endif %}

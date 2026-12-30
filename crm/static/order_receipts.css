@@ -133,10 +133,13 @@
     .receipts .receipt-mark { padding: 9px; }
 }
 
+@media (max-width: 440px) {
+    .receipt-tools .po-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .receipt-tools .po-switch .btn { font-size: 12px; }
+}
 @media (max-width: 360px) {
     .receipts #receipt-refresh span { display: none; }
     .receipts .receipt-contact { font-size: 12px; }
-    .receipt-tools .po-switch .btn { font-size: 10px; }
 }
 
 .receipt-number strong { display: block; }

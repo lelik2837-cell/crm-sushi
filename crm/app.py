@@ -20312,10 +20312,10 @@ def order_receipts():
 
 def _render_order_receipts(sheet):
     state = request.args.get('status')
-    if state not in ('transit', 'done', 'unprinted', 'cancelled'):
+    if state not in ('prepared', 'transit', 'done', 'unprinted', 'cancelled'):
         state = 'active'
     previous = request.args.get('return_status') if state in ('unprinted', 'cancelled') else state
-    if previous not in ('transit', 'done'):
+    if previous not in ('prepared', 'transit', 'done'):
         previous = 'active'
     number = request.args.get('number', '').strip()
     phone = _receipt_phone_digits(request.form.get('phone'))
@@ -20351,22 +20351,23 @@ def _render_order_receipts(sheet):
         conn.create_function('norm_status', 1, _norm_status)
         done = "norm_status(status) = 'выполнен'"
         transit = "norm_status(status) = 'в пути'"
+        prepared = "norm_status(status) = 'приготовлен'"
         # Чеки проверяем во всех статусах, до пагинации. После изменения суммы
         # старый чек также требует печати, даже если заказ уже выполнен.
         unprinted = f'(receipt_printed=0 OR receipt_printed_cents IS NOT {_RECEIPT_CENTS_SQL})'
-        total, completed, en_route, pending = conn.execute(f"""
+        total, completed, en_route, ready, pending = conn.execute(f"""
             SELECT COUNT(*), COUNT(CASE WHEN {done} THEN 1 END), COUNT(CASE WHEN {transit} THEN 1 END),
-                   COUNT(CASE WHEN {unprinted} THEN 1 END)
+                   COUNT(CASE WHEN {prepared} THEN 1 END), COUNT(CASE WHEN {unprinted} THEN 1 END)
             {source}
         """, params).fetchone()
-        # Заказы в пути входят также в общее число заказов в работе.
-        counts = dict(active=total - completed, transit=en_route, done=completed, unprinted=pending,
-                      cancelled=cancelled)
+        # Приготовленные заказы и заказы в пути также входят в «В работе».
+        counts = dict(active=total - completed, prepared=ready, transit=en_route, done=completed,
+                      unprinted=pending, cancelled=cancelled)
         if state == 'cancelled':
             source = cancelled_source
         else:
-            source += ' AND ' + {'active': f'NOT ({done})', 'transit': transit, 'done': done,
-                                 'unprinted': unprinted}[state]
+            source += ' AND ' + {'active': f'NOT ({done})', 'prepared': prepared, 'transit': transit,
+                                 'done': done, 'unprinted': unprinted}[state]
         page_size = 150
         pages = max(1, math.ceil(counts[state] / page_size))
         page = min(pages, max(1, request.args.get('page', 1, type=int)))

@@ -246,7 +246,7 @@ class OrderReceiptsTests(unittest.TestCase):
             cancelled_id = conn.execute('SELECT id FROM cancelled_receipts').fetchone()[0]
             self.assertIsNone(conn.execute('SELECT 1 FROM orders_report WHERE id=?', (old_id,)).fetchone())
         self.assertEqual(self.client.post(f'/reports/order-receipts/{old_id}/printed', json={'printed': True}).status_code, 404)
-        for status in ('active', 'transit', 'done', 'unprinted'):
+        for status in ('active', 'prepared', 'transit', 'done', 'unprinted'):
             html = self.report(status=status)
             self.assertIn('Отменено <b>1</b>', html)
             self.assertIn('Не распечатано <b>2</b>', html)
@@ -448,7 +448,32 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         self.assertEqual(self.client.post(f'/reports/order-receipts/{order_id}/prepared',
                                           json={'prepared': True}).status_code, 404)
 
-    def test_status_categories_overlap_only_for_orders_in_transit(self):
+    def test_prepared_filter_counts_current_status_and_preserves_search(self):
+        html = self.report(status='prepared', list=1)
+        self.assertRegex(html, r'id="status-prepared"[^>]* checked')
+        tabs = [html.index(f'for="status-{key}"') for key in ('active', 'prepared', 'transit', 'done')]
+        self.assertEqual(tabs, sorted(tabs))
+        self.assertIn('data-count="active">3</b>', html)
+        self.assertIn('data-count="prepared">1</b>', html)
+        self.assertEqual(html.count('<article '), 1)
+        self.assertIn('>1013</strong>', html)
+        self.assertIn('Приготовленных заказов пока нет', self.report(status='prepared', branch_ids=self.a))
+        self.ingest('Принят')
+        self.prepare(0, True)
+        self.assertIn('data-count="prepared">2</b>', self.report())
+        self.assertEqual(self.report(status='prepared').count('<article '), 2)
+        by_phone = self.phone_search('9000000001', status='prepared')
+        self.assertIn('data-count="prepared">1</b>', by_phone)
+        self.assertIn('>1012</strong>', by_phone)
+        self.assertNotIn('>1013</strong>', by_phone)
+        for tab in ('unprinted', 'cancelled'):
+            self.assertIn('data-target="prepared"', self.report(status=tab, return_status='prepared'))
+        for status in ('В пути', 'Выполнен'):
+            self.ingest(status)
+            self.assertIn('data-count="prepared">0</b>', self.report(number='1012'))
+            self.assertNotIn('>1012</strong>', self.report(status='prepared'))
+
+    def test_status_categories_include_transit_in_active(self):
         with self.module.get_db() as conn:
             conn.execute("UPDATE orders_report SET status='ВЫПОЛНЕН' WHERE id=?", (self.ids[2],))
             conn.execute("UPDATE orders_report SET status='В  ПУТИ' WHERE id=?", (self.ids[0],))
@@ -572,6 +597,10 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         order = self.ids[0]
         self.assertEqual(self.client.post(f'{first}/{order}/prepared', json={'prepared': True}).status_code, 200)
         self.assertIn('class="sn-badge ready">Приготовлен</span>', self.client.get(first).get_data(as_text=True))
+        prepared = self.client.get(first + '?status=prepared&list=1').get_data(as_text=True)
+        self.assertIn('data-count="prepared">1</b>', prepared)
+        self.assertIn('>1012</strong>', prepared)
+        self.assertNotIn('>1013</strong>', prepared)
         self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': True}).status_code, 200)
         self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 200)
         self.assertIn('Всё распечатано', self.client.get(first).get_data(as_text=True))
