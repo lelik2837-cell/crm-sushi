@@ -3,12 +3,17 @@
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='senler.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='preorders.css', v=2) }}">
-<link rel="stylesheet" href="{{ url_for('static', filename='order_receipts.css', v=6) }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='order_receipts.css', v=7) }}">
 <section class="sn-app po-report receipts">
     <header class="sn-header">
         <div>
+            {% if sheet %}
+            <div class="sn-eyebrow">ЛИСТ СМЕНЫ / {{ shift_branch.name }}</div>
+            <h1>Список чеков</h1>
+            {% else %}
             <div class="sn-eyebrow">ОТЧЁТЫ / ЗАКАЗЫ</div>
             <h1>Заказы по чекам</h1>
+            {% endif %}
             <p>Доставка и самовывоз на {{ day|date_ru_short }}</p>
         </div>
         <button class="btn btn-light" type="button" id="receipt-refresh" aria-label="Обновить">
@@ -30,6 +35,6 @@
 </section>
 {% endblock %}
 {% block scripts %}
-<script src="{{ url_for('static', filename='order_report_filters.js') }}"></script>
+<script src="{{ url_for('static', filename='order_report_filters.js', v=2) }}"></script>
 <script src="{{ url_for('static', filename='order_receipts.js', v=6) }}"></script>
 {% endblock %}

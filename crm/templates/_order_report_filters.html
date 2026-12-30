@@ -1,4 +1,5 @@
 <form class="sn-panel po-filters" id="po-filters" method="get">
+    {% if not sheet %}
     <div>
         <label for="po-day">Дата</label>
         <div class="po-date">
@@ -7,6 +8,7 @@
             <button type="button" class="btn btn-light" data-step="1" aria-label="Следующий день"><i class="bi bi-chevron-right"></i></button>
         </div>
     </div>
+    {% endif %}
     {% if time_by is defined %}
     <label>Группировка
         <select class="form-select" name="time_by">
@@ -15,12 +17,14 @@
         </select>
     </label>
     {% endif %}
+    {% if not sheet %}
     <div>
         <label for="po-branch-btn">Филиалы</label>
         {% with bs_id='po-branch', bs_empty_label='Все филиалы' if session.role == 'owner' else 'Свои филиалы' %}
             {% include '_branch_selector.html' %}
         {% endwith %}
     </div>
+    {% endif %}
     <label>Тип заказа
         <select class="form-select" name="type">
             {% for key, title in [('all', 'Все заказы'), ('delivery', 'Доставка'), ('pickup', 'Самовывоз')] %}

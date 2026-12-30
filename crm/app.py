@@ -2023,7 +2023,7 @@ def init_db():
             );
         ''')
 
-        # Кнопки-ссылки листа смены: отображаются только в выбранных филиалах.
+        # Кнопки листа смены отображаются только в выбранных филиалах.
         conn.executescript('''
             CREATE TABLE IF NOT EXISTS shift_sheet_buttons (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2042,6 +2042,9 @@ def init_db():
                 data BLOB NOT NULL
             );
         ''')
+
+        if 'receipt_date' not in {r[1] for r in conn.execute('PRAGMA table_info(shift_sheet_buttons)')}:
+            conn.execute('ALTER TABLE shift_sheet_buttons ADD COLUMN receipt_date TEXT')
 
         # Правила разбора банковских операций
         conn.executescript('''
@@ -19978,6 +19981,11 @@ def _available_order_branches(conn, item_code):
     return [b for b in branches if str(b['id']) in own]
 
 
+def _order_type_filter():
+    value = request.args.get('type')
+    return value if value in ('delivery', 'pickup') else 'all'
+
+
 def _order_report_filters(conn, item_code):
     """Общие фильтры «Предзаказов» и «Заказов по чекам» с правами конкретного отчёта."""
     try:
@@ -19985,9 +19993,7 @@ def _order_report_filters(conn, item_code):
     except ValueError:
         day = date.today().isoformat()
         flash('Некорректная дата. Показаны заказы на сегодня.', 'warning')
-    order_type = request.args.get('type', 'all')
-    if order_type not in ('delivery', 'pickup'):
-        order_type = 'all'
+    order_type = _order_type_filter()
     requested = set(request.args.getlist('branch_ids'))
     own = set(get_effective_branch_ids(item_code) or [])
     branches = _available_order_branches(conn, item_code)
@@ -20131,10 +20137,38 @@ def _receipt_phone_digits(raw):
     return digits[1:] if digits.startswith(('7', '8')) else digits
 
 
+# Старая вкладка не должна показывать или менять заказы после перенастройки кнопки.
+_SHIFT_RECEIPTS_PATH = '/shift/<int:shift_id>/receipts/<int:button_id>/<receipt_date>'
+
+
+def _shift_receipt_branch(conn, shift_id, button_id, receipt_date):
+    """Проверяем доступ к листу смены, назначение кнопки и её дату на каждом запросе."""
+    branch = conn.execute("""
+        SELECT b.id, b.name FROM shifts s
+        JOIN branches b ON b.id=s.branch_id
+        JOIN shift_sheet_button_branches bb ON bb.branch_id=s.branch_id
+        JOIN shift_sheet_buttons btn ON btn.id=bb.button_id
+        WHERE s.id=? AND btn.id=? AND btn.receipt_date=?
+    """, (shift_id, button_id, receipt_date)).fetchone()
+    if not branch or (session.get('role') != 'owner' and branch['id'] not in _session_branch_ids()):
+        abort(404)
+    return branch
+
+
+@app.route(_SHIFT_RECEIPTS_PATH, methods=['GET', 'POST'])
+@login_required
+def shift_order_receipts(**sheet):
+    return _render_order_receipts(sheet)
+
+
 @app.route('/reports/order-receipts', methods=['GET', 'POST'])
 @login_required
 @menu_permission_required('order_receipts')
 def order_receipts():
+    return _render_order_receipts({})
+
+
+def _render_order_receipts(sheet):
     state = request.args.get('status')
     if state not in ('transit', 'done', 'unprinted'):
         state = 'active'
@@ -20144,7 +20178,12 @@ def order_receipts():
     number = request.args.get('number', '').strip()
     phone = _receipt_phone_digits(request.form.get('phone'))
     with get_db() as conn:
-        filters, selected, include_unassigned = _order_report_filters(conn, 'order_receipts')
+        if sheet:
+            branch = _shift_receipt_branch(conn, **sheet)
+            filters = dict(day=sheet['receipt_date'], order_type=_order_type_filter(), shift_branch=branch)
+            selected, include_unassigned = [branch], False
+        else:
+            filters, selected, include_unassigned = _order_report_filters(conn, 'order_receipts')
         scope, ids = _order_branch_scope(selected, include_unassigned)
         where = [scope, "delivery_at >= ? AND delivery_at < date(?, '+1 day')"]
         params = [*ids, filters['day'], filters['day']]
@@ -20190,22 +20229,36 @@ def order_receipts():
         """, [*params, page_size, (page - 1) * page_size]).fetchall()
 
     template = '_order_receipt_list.html' if request.args.get('list') == '1' else 'order_receipts.html'
-    return render_template(template, **filters, rows=rows, counts=counts, state=state, previous=previous,
+    return render_template(template, **filters, sheet=sheet, rows=rows, counts=counts, state=state, previous=previous,
                            number=number, phone=phone,
                            branch_names={b['id']: b['name'] for b in selected}, page=page, pages=pages)
 
 
-def _receipt_access_scope(conn):
+def _receipt_access_scope(conn, sheet):
+    if sheet:
+        branch = _shift_receipt_branch(conn, **sheet)
+        day = sheet['receipt_date']
+        return "branch_id=? AND delivery_at>=? AND delivery_at<date(?, '+1 day')", [branch['id'], day, day]
     branches = _available_order_branches(conn, 'order_receipts')
     return _order_branch_scope(branches, session['role'] == 'owner')
+
+
+@app.get(_SHIFT_RECEIPTS_PATH + '/<int:order_id>/history')
+@login_required
+def shift_order_receipt_history(order_id, **sheet):
+    return _render_receipt_history(order_id, sheet)
 
 
 @app.get('/reports/order-receipts/<int:order_id>/history')
 @login_required
 @menu_permission_required('order_receipts')
 def order_receipt_history(order_id):
+    return _render_receipt_history(order_id, {})
+
+
+def _render_receipt_history(order_id, sheet):
     with get_db() as conn:
-        scope, ids = _receipt_access_scope(conn)
+        scope, ids = _receipt_access_scope(conn, sheet)
         order = conn.execute(f"""
             SELECT order_number, status, receipt_printed, receipt_printed_cents,
                    {_RECEIPT_CENTS_SQL} AS amount_cents FROM orders_report WHERE id=? AND {scope}
@@ -20220,18 +20273,28 @@ def order_receipt_history(order_id):
     return render_template('_order_receipt_history.html', order=order, events=events)
 
 
+@app.post(_SHIFT_RECEIPTS_PATH + '/<int:order_id>/printed')
+@login_required
+def shift_set_receipt_printed(order_id, **sheet):
+    return _save_receipt_printed(order_id, sheet)
+
+
 @app.post('/reports/order-receipts/<int:order_id>/printed')
 @login_required
 @menu_permission_required('order_receipts')
 def set_receipt_printed(order_id):
+    return _save_receipt_printed(order_id, {})
+
+
+def _save_receipt_printed(order_id, sheet):
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get('printed'), bool):
         return jsonify(error='Неверная отметка печати'), 400
     with get_db() as conn:
-        scope, ids = _receipt_access_scope(conn)
         printed = data['printed']
         # Импорт не должен изменить сумму между проверкой и фиксацией печати.
         conn.execute('BEGIN IMMEDIATE')
+        scope, ids = _receipt_access_scope(conn, sheet)
         order = conn.execute(f"""
             SELECT receipt_printed, receipt_printed_cents, {_RECEIPT_CENTS_SQL} AS amount_cents
             FROM orders_report WHERE id=? AND {scope}
@@ -20721,11 +20784,11 @@ def shift_sheet_settings():
                 abort(404)
             selected = [str(r['branch_id']) for r in conn.execute(
                 'SELECT branch_id FROM shift_sheet_button_branches WHERE button_id=?', (button_id,))]
-        form = dict(button) if button else {'id': '', 'title': '', 'url': '', 'file_name': None}
-        form['kind'] = 'file' if form['file_name'] else 'link'
+        form = dict(button) if button else {'id': '', 'title': '', 'url': '', 'file_name': None, 'receipt_date': None}
+        form['kind'] = 'receipts' if form['receipt_date'] else 'file' if form['file_name'] else 'link'
         if request.method == 'POST':
             form.update(title=request.form.get('title', '').strip(), url=request.form.get('url', '').strip(),
-                        kind=request.form.get('kind', 'link'))
+                        kind=request.form.get('kind', 'link'), receipt_date=request.form.get('receipt_date', '').strip())
             selected = list(dict.fromkeys(request.form.getlist('branch_ids')))
             valid_branches = {str(b['id']) for b in branches}
             upload = request.files.get('file')
@@ -20740,8 +20803,10 @@ def shift_sheet_settings():
                 valid_url = False
             if not form['title'] or len(form['title']) > 80:
                 error = 'Укажите название кнопки от 1 до 80 символов.'
-            elif form['kind'] not in ('link', 'file'):
-                error = 'Выберите тип кнопки: ссылка или файл.'
+            elif form['kind'] not in ('link', 'file', 'receipts'):
+                error = 'Выберите, что открывает кнопка.'
+            elif form['kind'] == 'receipts' and _parse_date_str(form['receipt_date']) != form['receipt_date']:
+                error = 'Выберите корректную дату заказов.'
             elif form['kind'] == 'link' and (not valid_url or len(form['url']) > 2048):
                 error = 'Укажите корректную ссылку с http:// или https:// (до 2048 символов).'
             elif not selected or not set(selected).issubset(valid_branches):
@@ -20768,17 +20833,18 @@ def shift_sheet_settings():
                 status = 400
             else:
                 saved_url = form['url'] if form['kind'] == 'link' else ''
+                receipt_date = form['receipt_date'] if form['kind'] == 'receipts' else None
                 if button:
-                    conn.execute('UPDATE shift_sheet_buttons SET title=?, url=? WHERE id=?',
-                                 (form['title'], saved_url, button['id']))
+                    conn.execute('UPDATE shift_sheet_buttons SET title=?, url=?, receipt_date=? WHERE id=?',
+                                 (form['title'], saved_url, receipt_date, button['id']))
                     conn.execute('DELETE FROM shift_sheet_button_branches WHERE button_id=?', (button['id'],))
                     saved_id = button['id']
                 else:
-                    saved_id = conn.execute('INSERT INTO shift_sheet_buttons(title,url) VALUES(?,?)',
-                                            (form['title'], saved_url)).lastrowid
+                    saved_id = conn.execute('INSERT INTO shift_sheet_buttons(title,url,receipt_date) VALUES(?,?,?)',
+                                            (form['title'], saved_url, receipt_date)).lastrowid
                 conn.executemany('INSERT INTO shift_sheet_button_branches(button_id,branch_id) VALUES(?,?)',
                                  [(saved_id, int(branch_id)) for branch_id in selected])
-                if form['kind'] == 'link':
+                if form['kind'] != 'file':
                     conn.execute('DELETE FROM shift_sheet_button_files WHERE button_id=?', (saved_id,))
                 elif file_data is not None:
                     conn.execute('''
@@ -20804,7 +20870,7 @@ def shift_sheet_settings():
         for row in buttons:
             row['branch_names'] = names.get(row['id'], [])
             row['branch_ids'] = branch_ids.get(row['id'], [])
-            row['kind'] = 'file' if row['file_name'] else 'link'
+            row['kind'] = 'receipts' if row['receipt_date'] else 'file' if row['file_name'] else 'link'
         branch_groups = get_branch_groups(conn)
     return render_template('shift_sheet_settings.html', buttons=buttons, branches=branches,
                            branch_groups=branch_groups,

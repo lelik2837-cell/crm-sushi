@@ -337,6 +337,53 @@ class OrderReceiptsTests(unittest.TestCase):
         self.ingest('Отмена')
         self.assertNotIn('>1012</strong>', self.report(status='done'))
 
+    def test_shift_button_grants_only_its_delivery_day_and_shift_branch(self):
+        with self.module.get_db() as conn:
+            shifts = [conn.execute("INSERT INTO shifts(branch_id,date) VALUES(?,'2026-12-22')",
+                                   (branch,)).lastrowid for branch in (self.a, self.b)]
+        saved = self.client.post('/settings/shift-sheet', data=dict(
+            kind='receipts', receipt_date='2026-12-30', title='Чеки', branch_ids=[self.a, self.b]))
+        self.assertEqual(saved.status_code, 302)
+        with self.module.get_db() as conn:
+            key = conn.execute('SELECT id FROM shift_sheet_buttons').fetchone()[0]
+        first, second = [f'/shift/{shift}/receipts/{key}/2026-12-30' for shift in shifts]
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.a, self.b])
+        self.assertEqual(self.client.get('/reports/order-receipts').status_code, 302)
+        self.assertEqual(self.history(0).status_code, 302)
+        self.assertEqual(self.mark(0, True).status_code, 302)
+        html = self.client.get(first, query_string={'branch_ids': self.b, 'date': '2026-12-31'}).get_data(as_text=True)
+        self.assertNotIn('id="po-day"', html)
+        self.assertNotIn('id="po-branch-btn"', html)
+        self.assertIn('Не распечатано <b>1</b>', html)
+        self.assertEqual(html.count('<article '), 1)
+        self.assertIn('>1012</strong>', html)
+        self.assertIn(f'{first}/{self.ids[0]}/history', html)
+        self.assertIn(f'{first}/{self.ids[0]}/printed', html)
+        other = self.client.get(second + '?list=1&status=unprinted').get_data(as_text=True)
+        self.assertIn('>1013</strong>', other)
+        self.assertEqual(other.count('<article '), 1)
+        self.assertNotIn('<article ', self.client.post(first + '?list=1', data={'phone': '9000000002'}).get_data(as_text=True))
+        for order in self.ids[1:]:
+            self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 404)
+            self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': True}).status_code, 404)
+        order = self.ids[0]
+        self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': True}).status_code, 200)
+        self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 200)
+        self.assertIn('Всё распечатано', self.client.get(first).get_data(as_text=True))
+        self.assertEqual(self.client.get(first.replace('12-30', '12-31')).status_code, 404)
+        with self.client.session_transaction() as session:
+            session['branch_ids'] = [self.a]
+        self.assertEqual(self.client.get(second).status_code, 404)
+        with self.module.get_db() as conn:
+            conn.execute('DELETE FROM shift_sheet_buttons WHERE id=?', (key,))
+        self.assertEqual(self.client.get(first).status_code, 404)
+        self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 404)
+        self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': False}).status_code, 404)
+        with self.client.session_transaction() as session:
+            session.clear()
+        self.assertIn('/login', self.client.get(first).location)
+
     def test_permissions_cover_read_and_write(self):
         with self.client.session_transaction() as session:
             session.update(role='admin', branch_ids=[self.a])

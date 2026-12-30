@@ -44,7 +44,7 @@
             <strong>{{ r.order_number }}</strong>
             <button type="button" class="receipt-history" aria-haspopup="dialog"
                     aria-label="История заказа № {{ r.order_number }}"
-                    data-url="{{ url_for('order_receipt_history', order_id=r.id) }}">
+                    data-url="{{ url_for('shift_order_receipt_history' if sheet else 'order_receipt_history', order_id=r.id, **sheet) }}">
                 <i class="bi bi-clock-history"></i> История
             </button>
         </div>
@@ -65,7 +65,7 @@
         {% set replace = r.receipt_printed and r.receipt_printed_cents != r.amount_cents %}
         <div class="receipt-action">
             <button class="btn receipt-mark{{ ' needs-reprint' if replace }}" type="button" id="receipt-{{ r.id }}"
-                    data-url="{{ url_for('set_receipt_printed', order_id=r.id) }}" data-cents="{{ r.amount_cents }}"
+                    data-url="{{ url_for('shift_set_receipt_printed' if sheet else 'set_receipt_printed', order_id=r.id, **sheet) }}" data-cents="{{ r.amount_cents }}"
                     aria-label="{{ 'Перепечатать' if replace else 'Распечатано' }}, заказ № {{ r.order_number }}"
                     aria-pressed="{{ 'true' if r.receipt_printed and not replace else 'false' }}">
                 <i class="bi bi-{{ 'printer' if replace else 'square' }}"></i><i class="bi bi-check-square-fill"></i>

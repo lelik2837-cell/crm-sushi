@@ -17,11 +17,11 @@
     font-weight: 600;
 }
 .receipt-check i { margin-right: 4px; }
-.receipt-check.pending { background: #c72940; color: white; }
+.receipt-check.pending { background: #fbeaec; color: #96394a; border-color: #edc4ca; }
 .receipt-check.ready { background: #e5f6ec; color: #1a7148; border-color: #b7e4ca; }
 .receipt-check.empty { background: #fff; color: #626b7e; border-color: var(--sn-line); }
 .receipts .receipt-check .btn { padding: 6px 12px; background: white; color: inherit; border-color: currentColor; }
-.receipts .receipt-check.pending .btn { color: #b31d34; border-color: white; }
+.receipts .receipt-check.pending .btn { border-color: #dfabb3; }
 .receipts .receipt-check .btn:hover { background: #f4f5f8; }
 .receipt-grid {
     display: grid;

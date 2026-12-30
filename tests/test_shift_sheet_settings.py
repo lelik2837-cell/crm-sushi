@@ -94,6 +94,34 @@ class ShiftSheetSettingsTests(unittest.TestCase):
         self.assertIn('value="bad"', html)
         self.assertRegex(html, rf'name="branch_ids" value="{self.branch}"\s+checked')
 
+    def test_receipt_date_validation_edit_and_conversion(self):
+        self.upload()
+        original = self.rows()[0]
+        key = original['id']
+        for invalid in ('', '2026-02-29', '2026-12-31 15:00'):
+            response = self.save(button_id=key, kind='receipts', receipt_date=invalid)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('Выберите корректную дату заказов', response.get_data(as_text=True))
+            self.assertEqual(self.rows(), [original])
+            self.assertTrue(self.rows('shift_sheet_button_files'))
+        self.assertEqual(self.save(button_id=key, kind='receipts', receipt_date='2026-12-31').status_code, 302)
+        self.module.init_db()
+        self.assertEqual(self.rows('shift_sheet_button_files'), [])
+        self.assertEqual(self.rows()[0]['url'], '')
+        html = self.client.get(f'/settings/shift-sheet?edit={key}').get_data(as_text=True)
+        self.assertIn('Список чеков · 31.12.2026', html)
+        self.assertIn('value="receipts" checked', html)
+        self.assertIn('value="2026-12-31"', html)
+        url = f'/shift/{self.shifts[0]}/receipts/{key}/2026-12-31'
+        self.assertIn(url, self.client.get(f'/shift/{self.shifts[0]}').get_data(as_text=True))
+        self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(self.client.get(f'/shift/{self.shifts[1]}/receipts/{key}/2026-12-31').status_code, 404)
+        self.save(button_id=key, kind='receipts', receipt_date='2027-01-01')
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.save(button_id=key, kind='link')
+        self.assertIsNone(self.rows()[0]['receipt_date'])
+        self.assertEqual(self.client.get(f'/shift/{self.shifts[0]}/receipts/{key}/2027-01-01').status_code, 404)
+
     def test_multiple_branches_closed_shift_and_escaped_title(self):
         self.assertEqual(self.save(title='<script>alert(1)</script>', branch_ids=[str(self.branch), str(self.branch), str(self.other_branch)]).status_code, 302)
         self.assertEqual(len(self.rows('shift_sheet_button_branches')), 2)

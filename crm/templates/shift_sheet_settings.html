@@ -11,14 +11,19 @@
         <h4 class="mb-0"><i class="bi bi-layout-text-window me-2"></i>Настройка листа смены</h4>
         <button type="button" class="btn btn-primary" id="add-sheet-button"><i class="bi bi-plus-lg me-1"></i>Добавить кнопку</button>
     </div>
-    <p class="text-muted mb-4">Ссылки и файлы в листе смены выбранных подразделений — над разменом и промокодом листовки.</p>
+    <p class="text-muted mb-4">Кнопки появятся в листе смены выбранных подразделений над разменом и промокодом листовки.</p>
     <h6 class="text-muted mb-3">Добавленные кнопки · {{ buttons|length }}</h6>
     {% for button in buttons %}
     <div class="card mb-2 sheet-button-row" id="sheet-button-{{ button.id }}">
-        <i class="bi {{ 'bi-file-earmark-text' if button.file_name else 'bi-link-45deg' }} text-primary" aria-hidden="true"></i>
+        <i class="bi {{ 'bi-receipt' if button.receipt_date else 'bi-file-earmark-text' if button.file_name else 'bi-link-45deg' }} text-primary" aria-hidden="true"></i>
         <div class="sheet-button-title" style="flex:1 1 200px">
+            {% if button.receipt_date %}
+            <span class="fw-semibold">{{ button.title }}</span>
+            <div class="small text-muted mt-1">Список чеков · {{ button.receipt_date|date_fmt }}</div>
+            {% else %}
             <a class="fw-semibold text-decoration-none" href="{{ url_for('shift_sheet_button_file', button_id=button.id) if button.file_name else button.url }}" target="_blank" rel="noopener noreferrer">{{ button.title }}</a>
             <div class="small text-muted mt-1">{{ 'Файл · ' + button.file_name if button.file_name else 'Ссылка' }}</div>
+            {% endif %}
             <div class="small text-muted text-truncate" title="{{ button.branch_names|join(', ') }}">{{ button.branch_names|join(', ') or 'Подразделения не выбраны' }}</div>
         </div>
         <div class="d-flex flex-wrap gap-2">
@@ -51,12 +56,16 @@
                     <fieldset class="mb-3">
                         <legend class="fs-6 mb-2">Что открывает кнопка</legend>
                         <div class="form-check form-check-inline">
-                            <input class="form-check-input" type="radio" name="kind" id="button-kind-link" value="link" {% if form.kind != 'file' %}checked{% endif %}>
+                            <input class="form-check-input" type="radio" name="kind" id="button-kind-link" value="link" {% if form.kind not in ('file', 'receipts') %}checked{% endif %}>
                             <label class="form-check-label" for="button-kind-link">Ссылка</label>
                         </div>
                         <div class="form-check form-check-inline">
                             <input class="form-check-input" type="radio" name="kind" id="button-kind-file" value="file" {% if form.kind == 'file' %}checked{% endif %}>
                             <label class="form-check-label" for="button-kind-file">Файл</label>
+                        </div>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input" type="radio" name="kind" id="button-kind-receipts" value="receipts" {% if form.kind == 'receipts' %}checked{% endif %}>
+                            <label class="form-check-label" for="button-kind-receipts">Список чеков</label>
                         </div>
                     </fieldset>
                     <div class="mb-3" id="button-link-fields">
@@ -68,6 +77,11 @@
                         <div class="small text-muted mb-2" id="current-file"></div>
                         <input class="form-control" id="button-file" name="file" type="file" accept="{{ file_accept }}">
                         <div class="form-text">PDF, Word, Excel, PowerPoint, TXT, CSV, JPG, PNG, WebP — до 10 МБ. PDF откроется в новой вкладке, остальные файлы скачаются.</div>
+                    </div>
+                    <div class="mb-3" id="button-receipts-fields" hidden>
+                        <label class="form-label" for="button-receipt-date">Дата доставки или самовывоза</label>
+                        <input class="form-control" style="max-width:220px" id="button-receipt-date" name="receipt_date" type="date" value="{{ form.receipt_date or '' }}">
+                        <div class="form-text">Все, кому доступен лист смены, смогут видеть телефоны и отмечать печать чеков только за выбранную дату и только в филиале этой смены.</div>
                     </div>
                     <div class="mb-2">
                         <label class="form-label d-block" for="sheet-btn">Подразделения</label>
@@ -96,17 +110,17 @@
     const modal = bootstrap.Modal.getOrCreateInstance(editor);
     const fileInput = document.getElementById('button-file');
     const urlInput = document.getElementById('button-url');
+    const dateInput = document.getElementById('button-receipt-date');
     const checkboxes = Array.from(form.querySelectorAll('input[name="branch_ids"]'));
     let currentFile = {{ form.file_name|tojson }};
 
     function updateKind() {
-        const isFile = document.getElementById('button-kind-file').checked;
-        document.getElementById('button-link-fields').hidden = isFile;
-        document.getElementById('button-file-fields').hidden = !isFile;
-        urlInput.required = !isFile;
-        urlInput.disabled = isFile;
-        fileInput.disabled = !isFile;
-        fileInput.required = isFile && !currentFile;
+        const kind = form.elements.kind.value;
+        for (const [key, input] of [['link', urlInput], ['file', fileInput], ['receipts', dateInput]]) {
+            document.getElementById('button-' + key + '-fields').hidden = kind !== key;
+            input.disabled = kind !== key;
+            input.required = kind === key && !(key === 'file' && currentFile);
+        }
         document.getElementById('current-file').textContent = currentFile ? 'Прикреплён: ' + currentFile + '. Выберите новый файл, только если хотите его заменить.' : '';
     }
     function updateBranchLabel() {
@@ -119,8 +133,8 @@
         document.getElementById('button-title').value = button ? button.title : '';
         urlInput.value = button ? button.url : '';
         currentFile = button ? button.file_name : null;
-        document.getElementById('button-kind-file').checked = !!currentFile;
-        document.getElementById('button-kind-link').checked = !currentFile;
+        form.elements.kind.value = button ? button.kind : 'link';
+        dateInput.value = button?.receipt_date || '';
         checkboxes.forEach(cb => { cb.checked = !!button && button.branch_ids.includes(cb.value); });
         document.getElementById('button-editor-title').textContent = button ? 'Редактировать кнопку' : 'Добавить кнопку';
         document.getElementById('save-sheet-button').textContent = button ? 'Сохранить изменения' : 'Добавить кнопку';

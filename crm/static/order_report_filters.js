@@ -4,7 +4,7 @@
         if (event.target.matches('.po-switch input[form="po-filters"]')) form.requestSubmit();
     });
     const day = form.elements.date;
-    const picker = window.flatpickr && flatpickr(day, {
+    const picker = day && window.flatpickr && flatpickr(day, {
         altInput: true, altFormat: 'd.m.Y', dateFormat: 'Y-m-d', disableMobile: true
     });
     if (picker) picker.altInput.setAttribute('aria-label', 'Дата');
