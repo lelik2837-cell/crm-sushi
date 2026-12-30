@@ -123,34 +123,60 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertNotIn('>1012</strong>', self.report(number='13'))
         self.assertIn('Заказов по выбранным условиям нет', self.report(branch_ids='unknown'))
 
-    def test_pending_pages_and_counts_across_all_orders(self):
+    def test_status_categories_overlap_only_for_orders_in_transit(self):
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE orders_report SET status='ВЫПОЛНЕН' WHERE id=?", (self.ids[2],))
+            conn.execute("UPDATE orders_report SET status='В  ПУТИ' WHERE id=?", (self.ids[0],))
+        self.mark(0, True)
+        for filters in ({}, {'status': 'active'}, {'status': 'bad'}, {'print': 'printed'}):
+            html = self.report(**filters)
+            self.assertRegex(html, r'id="status-active"[^>]* checked')
+            self.assertIn('>1012</strong>', html)
+            self.assertIn('>1014</strong>', html)
+            self.assertNotIn('>1013</strong>', html)
+            self.assertIn('data-count="active">2</b>', html)
+            self.assertIn('data-count="transit">1</b>', html)
+            self.assertIn('data-count="done">1</b>', html)
+        transit = self.report(status='transit', list=1)
+        self.assertIn('>1012</strong>', transit)
+        self.assertEqual(transit.count('<article '), 1)
+        self.assertIn('aria-pressed="true"', transit)
+        completed = self.report(status='done')
+        self.assertIn('>1013</strong>', completed)
+        self.assertEqual(completed.count('<article '), 1)
+        self.assertIn('Все заказы выполнены', self.report(branch_ids=self.b))
+        self.assertIn('Выполненных заказов пока нет', self.report(branch_ids=self.a, status='done'))
+        self.assertIn('Заказов в пути нет', self.report(number='1014', status='transit'))
+
+    def test_active_pages_include_orders_without_status(self):
         with self.module.get_db() as conn:
             conn.executemany("""INSERT INTO orders_report
                 (order_number, branch_raw, branch_id, received_at, delivery_at, order_type)
                 VALUES (?, 'Центр', ?, '2026-12-30 12:30:00', '2026-12-30 19:00:00', 'Самовывоз')""",
                 [(str(2000 + i), self.a) for i in range(151)])
         self.mark(2, True)
-        html = self.report(print='pending', type='pickup', page=2)
-        self.assertEqual(html.count('class="receipt-grid receipt-row"'), 1)
+        html = self.report(status='active', type='pickup', page=2)
+        self.assertEqual(html.count('class="receipt-grid receipt-row"'), 2)
         self.assertIn('>2150</strong>', html)
-        self.assertIn('data-count="all">152</b>', html)
-        self.assertIn('data-count="printed">1</b>', html)
-        self.assertIn('data-count="pending">151</b>', html)
+        self.assertIn('data-count="active">152</b>', html)
+        self.assertIn('data-count="done">0</b>', html)
+        self.assertIn('data-count="transit">0</b>', html)
 
     def test_mark_survives_sync_and_is_specific_to_order(self):
         self.assertEqual(self.mark(0, True).get_json(), {'printed': True})
         self.assertEqual(self.mark(0, True).status_code, 200)
         self.ingest('Выполнен')
-        printed = self.report(print='printed')
+        printed = self.report(status='done')
         self.assertIn('aria-pressed="true"', printed)
         self.assertIn('Выполнен', printed)
         self.assertNotIn('>1013</strong>', printed)
-        self.assertNotIn('>1012</strong>', self.report(print='pending'))
-        self.assertNotIn('>1012</strong>', self.report(date='2026-12-31', print='printed'))
-        self.assertEqual(self.mark(0, False).get_json(), {'printed': False})
-        self.assertIn('Распечатанных чеков пока нет', self.report(print='printed'))
-        self.ingest('Отмена')
         self.assertNotIn('>1012</strong>', self.report())
+        self.assertNotIn('>1012</strong>', self.report(status='transit'))
+        self.assertIn('aria-pressed="false"', self.report(date='2026-12-31'))
+        self.assertEqual(self.mark(0, False).get_json(), {'printed': False})
+        self.assertIn('aria-pressed="false"', self.report(status='done'))
+        self.ingest('Отмена')
+        self.assertNotIn('>1012</strong>', self.report(status='done'))
 
     def test_permissions_cover_read_and_write(self):
         with self.client.session_transaction() as session:

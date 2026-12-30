@@ -20023,9 +20023,9 @@ def preorders_report():
 @login_required
 @menu_permission_required('order_receipts')
 def order_receipts():
-    state = request.args.get('print', 'all')
-    if state not in ('pending', 'printed'):
-        state = 'all'
+    state = request.args.get('status')
+    if state not in ('transit', 'done'):
+        state = 'active'
     number = request.args.get('number', '').strip()
     with get_db() as conn:
         filters, selected, include_unassigned = _order_report_filters(conn, 'order_receipts')
@@ -20042,13 +20042,18 @@ def order_receipts():
             where.append('instr(order_number, ?) > 0')
             params.append(number)
         source = "FROM orders_report INDEXED BY idx_orders_report_delivery WHERE " + ' AND '.join(where)
-        total, printed = conn.execute(
-            'SELECT COUNT(*), COALESCE(SUM(receipt_printed), 0) ' + source, params
-        ).fetchone()
-        counts = dict(all=total, printed=printed, pending=total - printed)
-        if state != 'all':
-            source += ' AND receipt_printed = ?'
-            params.append(int(state == 'printed'))
+        # SQLite lower() не приводит кириллицу к нижнему регистру. Используем
+        # нормализацию дашборда, включая заказы без статуса в «В работе».
+        conn.create_function('norm_status', 1, _norm_status)
+        done = "norm_status(status) = 'выполнен'"
+        transit = "norm_status(status) = 'в пути'"
+        total, completed, en_route = conn.execute(f"""
+            SELECT COUNT(*), COUNT(CASE WHEN {done} THEN 1 END), COUNT(CASE WHEN {transit} THEN 1 END)
+            {source}
+        """, params).fetchone()
+        # Заказы в пути входят также в общее число заказов в работе.
+        counts = dict(active=total - completed, transit=en_route, done=completed)
+        source += ' AND ' + {'active': f'NOT ({done})', 'transit': transit, 'done': done}[state]
         page_size = 150
         pages = max(1, math.ceil(counts[state] / page_size))
         page = min(pages, max(1, request.args.get('page', 1, type=int)))

@@ -1,9 +1,9 @@
 <div class="receipt-tools">
-    <div class="po-switch" role="group" aria-label="Печать чеков">
-        {% for key, label in [('all', 'Все'), ('pending', 'Без отметки'), ('printed', 'Распечатано')] %}
-        <input type="radio" class="btn-check" name="print" id="print-{{ key }}" value="{{ key }}"
+    <div class="po-switch" role="group" aria-label="Статус заказа">
+        {% for key, label in [('active', 'В работе'), ('transit', 'В пути'), ('done', 'Выполнен')] %}
+        <input type="radio" class="btn-check" name="status" id="status-{{ key }}" value="{{ key }}"
                form="po-filters" {% if state == key %}checked{% endif %}>
-        <label class="btn" for="print-{{ key }}">{{ label }} <b data-count="{{ key }}">{{ counts[key] }}</b></label>
+        <label class="btn" for="status-{{ key }}">{{ label }} <b data-count="{{ key }}">{{ counts[key] }}</b></label>
         {% endfor %}
     </div>
     <span class="sn-muted sn-small">Обновлено в {{ now().strftime('%H:%M') }}</span>
@@ -58,7 +58,7 @@
 </div>
 {% else %}
 <div class="sn-panel sn-empty">
-    <i class="bi bi-{{ 'check2-circle' if counts.all and state == 'pending' else 'receipt' }}"></i>
-    <h3>{% if not counts.all %}Заказов по выбранным условиям нет{% elif state == 'pending' %}Все чеки распечатаны{% else %}Распечатанных чеков пока нет{% endif %}</h3>
+    <i class="bi bi-receipt"></i>
+    <h3>{% if not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
 </div>
 {% endif %}

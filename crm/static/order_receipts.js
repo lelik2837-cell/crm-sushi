@@ -84,18 +84,12 @@
             const result = await response.json();
             if (!response.ok || result.printed !== printed) throw new Error(result.error);
             button.setAttribute('aria-pressed', String(printed));
-            for (const name of ['printed', 'pending']) {
-                const count = list.querySelector('[data-count="' + name + '"]');
-                count.textContent = Number(count.textContent) + ((name === 'printed') === printed ? 1 : -1);
-            }
-            if (!document.getElementById('print-all').checked) button.closest('article').remove();
         } catch (err) {
             showError('Не удалось сохранить отметку. Обновите список и попробуйте ещё раз.');
         } finally {
             button.disabled = false;
             historyButton.disabled = false;
             saving--;
-            if (!document.getElementById('print-all').checked) updateList();
         }
     });
 
