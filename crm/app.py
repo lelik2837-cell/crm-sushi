@@ -156,6 +156,7 @@ MENU_ITEMS = [
     ('shifts_archive',        'Смены',                    'reports',  True),
     ('reports_shifts',        'Выручка',                  'reports',  True),
     ('preorders_report',      'Предзаказы',               'reports',  True),
+    ('order_receipts',        'Заказы по чекам',           'reports',  True),
     ('reports_salary',        'Зарплаты',                 'reports',  True),
     ('rfm_analysis',          'RFM анализ',               'reports',  True),
     ('expenses_report',       'Другие расходы',           'reports',  True),
@@ -2444,6 +2445,36 @@ def init_db():
             conn.execute("ALTER TABLE orders_report ADD COLUMN delivery_at TIMESTAMP")
         if 'phone' not in _or_cols:
             conn.execute("ALTER TABLE orders_report ADD COLUMN phone TEXT")
+        if 'receipt_printed' not in _or_cols:
+            # Ручная отметка сотрудника. Повторная синхронизация меняет только поля выгрузки.
+            conn.execute("ALTER TABLE orders_report ADD COLUMN receipt_printed INTEGER NOT NULL DEFAULT 0")
+        # Оба пути импорта используют UPSERT. Триггеры фиксируют первое наблюдение
+        # и смену статуса в той же транзакции, без обхода всего архива при миграции.
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS order_receipt_history (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER NOT NULL REFERENCES orders_report(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('status', 'printed', 'unprinted')),
+                previous_status TEXT,
+                status TEXT,
+                user_id INTEGER,
+                user_name TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_order_receipt_history ON order_receipt_history(order_id, id);
+            CREATE TRIGGER IF NOT EXISTS order_receipt_initial_status
+            AFTER INSERT ON orders_report WHEN NEW.status IS NOT NULL
+            BEGIN
+                INSERT INTO order_receipt_history(order_id, kind, status)
+                VALUES (NEW.id, 'status', NEW.status);
+            END;
+            CREATE TRIGGER IF NOT EXISTS order_receipt_changed_status
+            AFTER UPDATE OF status ON orders_report WHEN NEW.status IS NOT OLD.status
+            BEGIN
+                INSERT INTO order_receipt_history(order_id, kind, previous_status, status)
+                VALUES (NEW.id, 'status', OLD.status, NEW.status);
+            END;
+        """)
         if 'source_raw' not in _or_cols:
             # «Источник заказа» из выгрузки (Оператор/Сайт/Приложение Android.../Зал/Касса
             # самообслуживания/Агрегатор и т.п., просьба пользователя 2026-09-13) — исходное
@@ -19864,6 +19895,14 @@ def delete_uniform_issuance(issuance_id):
     return redirect(url_for('uniform_page', tab=tab, group_id=group_id))
 
 
+def _order_branch_scope(branches, include_unassigned):
+    ids = [b['id'] for b in branches]
+    scope = f"branch_id IN ({','.join('?' * len(ids))})" if ids else '0'
+    if include_unassigned:
+        scope = f'({scope} OR branch_id IS NULL)'
+    return scope, ids
+
+
 def _preorders_stats(conn, day, time_by, order_type, preorder_only, branches, include_unassigned):
     """Один набор почасовых данных для графика, итогов и столбцов филиалов."""
     # При фильтре по филиалам SQLite иначе может перечитывать их историю за все годы.
@@ -19873,10 +19912,7 @@ def _preorders_stats(conn, day, time_by, order_type, preorder_only, branches, in
         column, date_index = 'delivery_at', 'idx_orders_report_delivery'
     delivery = "order_type LIKE 'Доставка%'"
     pickup = "order_type = 'Общий - самовывоз'"
-    ids = [b['id'] for b in branches]
-    scope = f"branch_id IN ({','.join('?' * len(ids))})" if ids else '0'
-    if include_unassigned:
-        scope = f'({scope} OR branch_id IS NULL)'
+    scope, ids = _order_branch_scope(branches, include_unassigned)
     where = [f"{column} >= ? AND {column} < date(?, '+1 day')", scope]
     if order_type == 'delivery':
         where.append(delivery)
@@ -19918,41 +19954,54 @@ def _preorders_stats(conn, day, time_by, order_type, preorder_only, branches, in
     return columns, hours, total
 
 
-@app.route('/reports/preorders')
-@login_required
-@menu_permission_required('preorders_report')
-def preorders_report():
+def _available_order_branches(conn, item_code):
+    branches = conn.execute('SELECT id, name FROM branches WHERE is_active=1 ORDER BY name').fetchall()
+    if can_pick_other_branches(item_code):
+        return branches
+    own = set(get_effective_branch_ids(item_code) or [])
+    return [b for b in branches if str(b['id']) in own]
+
+
+def _order_report_filters(conn, item_code):
+    """Общие фильтры «Предзаказов» и «Заказов по чекам» с правами конкретного отчёта."""
     try:
         day = date.fromisoformat(request.args.get('date', date.today().isoformat())).isoformat()
     except ValueError:
         day = date.today().isoformat()
         flash('Некорректная дата. Показаны заказы на сегодня.', 'warning')
-    time_by = 'received' if request.args.get('time_by') == 'received' else 'delivery'
     order_type = request.args.get('type', 'all')
     if order_type not in ('delivery', 'pickup'):
         order_type = 'all'
-    preorder_only = request.args.get('preorder') == '1'
     requested = set(request.args.getlist('branch_ids'))
-    own = set(get_effective_branch_ids('preorders_report') or [])
-    can_pick = can_pick_other_branches('preorders_report')
-    with get_db() as conn:
-        branches = conn.execute('SELECT id, name FROM branches WHERE is_active=1 ORDER BY name').fetchall()
-        if not can_pick:
-            branches = [b for b in branches if str(b['id']) in own]
-        allowed = {b['id'] for b in branches}
-        groups = []
-        for group in get_branch_groups(conn):
-            ids = [bid for bid in group['branch_ids'] if bid in allowed]
-            if ids:
-                groups.append(dict(name=group['name'], branch_ids=ids))
-        if branches:
-            # Пустой выбор у владельца возвращает полный отчёт, включая заказы без привязки.
-            groups.insert(0, dict(name='Все филиалы', branch_ids=[] if session['role'] == 'owner' else sorted(allowed)))
+    own = set(get_effective_branch_ids(item_code) or [])
+    branches = _available_order_branches(conn, item_code)
+    allowed = {b['id'] for b in branches}
+    groups = []
+    for group in get_branch_groups(conn):
+        ids = [bid for bid in group['branch_ids'] if bid in allowed]
+        if ids:
+            groups.append(dict(name=group['name'], branch_ids=ids))
+    if branches:
+        # Пустой выбор у владельца возвращает полный отчёт, включая заказы без привязки.
+        groups.insert(0, dict(name='Все филиалы', branch_ids=[] if session['role'] == 'owner' else sorted(allowed)))
 
-        all_default = session['role'] == 'owner' and not requested
-        selected = [b for b in branches if all_default or str(b['id']) in (requested or own)]
+    all_default = session['role'] == 'owner' and not requested
+    selected = [b for b in branches if all_default or str(b['id']) in (requested or own)]
+    filters = dict(day=day, order_type=order_type, branches=branches, branch_groups=groups,
+                   selected_ids=[str(b['id']) for b in selected] if requested else [])
+    return filters, selected, all_default
+
+
+@app.route('/reports/preorders')
+@login_required
+@menu_permission_required('preorders_report')
+def preorders_report():
+    time_by = 'received' if request.args.get('time_by') == 'received' else 'delivery'
+    preorder_only = request.args.get('preorder') == '1'
+    with get_db() as conn:
+        filters, selected, all_default = _order_report_filters(conn, 'preorders_report')
         columns, hours, total = _preorders_stats(
-            conn, day, time_by, order_type, preorder_only, selected, all_default)
+            conn, filters['day'], time_by, filters['order_type'], preorder_only, selected, all_default)
 
     metric = 'count' if request.args.get('metric') == 'count' else 'amount'
     peak_hour = max(hours, key=lambda h: hours[h][metric])
@@ -19964,12 +20013,101 @@ def preorders_report():
     chart_branches = [b for b in columns if round(total['branches'][b['id']]['amount'], 2) != 0]
     # Общая шкала мини-графиков позволяет сравнивать филиалы по высоте столбцов.
     branch_max = max((row['branches'][b['id']][metric] for row in hours.values() for b in chart_branches), default=0)
-    return render_template('preorders_report.html', day=day, time_by=time_by, order_type=order_type,
+    return render_template('preorders_report.html', **filters, time_by=time_by,
                            average_check=average_check, chart_branches=chart_branches,
                            metric=metric, peak_hour=peak_hour, branch_max=branch_max,
-                           preorder_only=preorder_only, branches=branches, branch_groups=groups,
-                           selected_ids=[str(b['id']) for b in selected] if requested else [],
-                           columns=columns, hours=hours, total=total)
+                           preorder_only=preorder_only, columns=columns, hours=hours, total=total)
+
+
+@app.route('/reports/order-receipts')
+@login_required
+@menu_permission_required('order_receipts')
+def order_receipts():
+    state = request.args.get('print', 'all')
+    if state not in ('pending', 'printed'):
+        state = 'all'
+    number = request.args.get('number', '').strip()
+    with get_db() as conn:
+        filters, selected, include_unassigned = _order_report_filters(conn, 'order_receipts')
+        scope, ids = _order_branch_scope(selected, include_unassigned)
+        where = [scope, "delivery_at >= ? AND delivery_at < date(?, '+1 day')"]
+        params = [*ids, filters['day'], filters['day']]
+        pickup = "order_type IN ('Общий - самовывоз', 'Самовывоз', 'С собой', 'Зал')"
+        delivery = "order_type LIKE 'Доставка%'"
+        if filters['order_type'] == 'pickup':
+            where.append(pickup)
+        elif filters['order_type'] == 'delivery':
+            where.append(delivery)
+        if number:
+            where.append('instr(order_number, ?) > 0')
+            params.append(number)
+        source = "FROM orders_report INDEXED BY idx_orders_report_delivery WHERE " + ' AND '.join(where)
+        total, printed = conn.execute(
+            'SELECT COUNT(*), COALESCE(SUM(receipt_printed), 0) ' + source, params
+        ).fetchone()
+        counts = dict(all=total, printed=printed, pending=total - printed)
+        if state != 'all':
+            source += ' AND receipt_printed = ?'
+            params.append(int(state == 'printed'))
+        page_size = 150
+        pages = max(1, math.ceil(counts[state] / page_size))
+        page = min(pages, max(1, request.args.get('page', 1, type=int)))
+        rows = conn.execute(f"""
+            SELECT id, order_number, phone, branch_raw, branch_id, amount,
+                   delivery_at, status, receipt_printed, {pickup} AS pickup, {delivery} AS delivery
+            {source} ORDER BY delivery_at, id LIMIT ? OFFSET ?
+        """, [*params, page_size, (page - 1) * page_size]).fetchall()
+
+    template = '_order_receipt_list.html' if request.args.get('list') == '1' else 'order_receipts.html'
+    return render_template(template, **filters, rows=rows, counts=counts, state=state, number=number,
+                           branch_names={b['id']: b['name'] for b in selected}, page=page, pages=pages)
+
+
+def _receipt_access_scope(conn):
+    branches = _available_order_branches(conn, 'order_receipts')
+    return _order_branch_scope(branches, session['role'] == 'owner')
+
+
+@app.get('/reports/order-receipts/<int:order_id>/history')
+@login_required
+@menu_permission_required('order_receipts')
+def order_receipt_history(order_id):
+    with get_db() as conn:
+        scope, ids = _receipt_access_scope(conn)
+        order = conn.execute(f"""
+            SELECT order_number, status, receipt_printed FROM orders_report WHERE id=? AND {scope}
+        """, [order_id, *ids]).fetchone()
+        if not order:
+            abort(404)
+        events = conn.execute("""
+            SELECT kind, previous_status, status, user_name,
+                   strftime('%d.%m.%Y %H:%M:%S', created_at, '+7 hours') AS local_time
+            FROM order_receipt_history WHERE order_id=? ORDER BY id DESC
+        """, (order_id,)).fetchall()
+    return render_template('_order_receipt_history.html', order=order, events=events)
+
+
+@app.post('/reports/order-receipts/<int:order_id>/printed')
+@login_required
+@menu_permission_required('order_receipts')
+def set_receipt_printed(order_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('printed'), bool):
+        return jsonify(error='Неверная отметка печати'), 400
+    with get_db() as conn:
+        scope, ids = _receipt_access_scope(conn)
+        printed = data['printed']
+        result = conn.execute(f"""
+            UPDATE orders_report SET receipt_printed=? WHERE id=? AND {scope} AND receipt_printed!=?
+        """, [printed, order_id, *ids, printed])
+        if result.rowcount:
+            conn.execute("""
+                INSERT INTO order_receipt_history(order_id, kind, user_id, user_name)
+                VALUES (?, ?, ?, ?)
+            """, (order_id, 'printed' if printed else 'unprinted', session['user_id'], session.get('full_name')))
+        elif not conn.execute(f'SELECT 1 FROM orders_report WHERE id=? AND {scope}', [order_id, *ids]).fetchone():
+            return jsonify(error='Заказ недоступен. Обновите список.'), 404
+    return jsonify(printed=data['printed'])
 
 
 @app.route('/orders-report')

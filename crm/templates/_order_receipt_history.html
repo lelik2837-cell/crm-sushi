@@ -1,0 +1,26 @@
+<div class="receipt-summary">
+    <span>{{ order.status or 'Нет статуса' }}</span>
+    <span><i class="bi bi-printer"></i> {{ 'Распечатано' if order.receipt_printed else 'Без отметки' }}</span>
+</div>
+{% if events %}
+<ol class="receipt-timeline">
+    {% for event in events %}
+    <li class="event-{{ event.kind }}">
+        <i aria-hidden="true" class="bi bi-{{ 'arrow-left-right' if event.kind == 'status' else 'printer' if event.kind == 'printed' else 'arrow-counterclockwise' }}"></i>
+        <div>
+            {% if event.kind == 'status' %}
+            <strong>{% if event.previous_status %}{{ event.previous_status }} → {% endif %}{{ event.status or 'Нет статуса' }}</strong>
+            <small>Статус заказа</small>
+            {% else %}
+            <strong>{{ 'Отметка «Распечатано» поставлена' if event.kind == 'printed' else 'Отметка «Распечатано» снята' }}</strong>
+            <small>{{ event.user_name or 'Сотрудник' }}</small>
+            {% endif %}
+        </div>
+        <time>{{ event.local_time[11:] }}<small>{{ event.local_time[:10] }}</small></time>
+    </li>
+    {% endfor %}
+</ol>
+<p class="sn-muted sn-small mb-0">Время статуса указано по моменту получения данных в CRM. Часовой пояс Новосибирска (UTC+7).</p>
+{% else %}
+<p class="sn-muted mb-0">Пока нет записей. Здесь появятся изменения статуса и отметки о печати.</p>
+{% endif %}

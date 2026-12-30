@@ -1,0 +1,42 @@
+<form class="sn-panel po-filters" id="po-filters" method="get">
+    <div>
+        <label for="po-day">Дата</label>
+        <div class="po-date">
+            <button type="button" class="btn btn-light" data-step="-1" aria-label="Предыдущий день"><i class="bi bi-chevron-left"></i></button>
+            <input class="form-control" type="date" name="date" id="po-day" value="{{ day }}" required>
+            <button type="button" class="btn btn-light" data-step="1" aria-label="Следующий день"><i class="bi bi-chevron-right"></i></button>
+        </div>
+    </div>
+    {% if time_by is defined %}
+    <label>Группировка
+        <select class="form-select" name="time_by">
+            <option value="delivery" {% if time_by == 'delivery' %}selected{% endif %}>По времени доставки</option>
+            <option value="received" {% if time_by == 'received' %}selected{% endif %}>По времени приёма</option>
+        </select>
+    </label>
+    {% endif %}
+    <div>
+        <label for="po-branch-btn">Филиалы</label>
+        {% with bs_id='po-branch', bs_empty_label='Все филиалы' if session.role == 'owner' else 'Свои филиалы' %}
+            {% include '_branch_selector.html' %}
+        {% endwith %}
+    </div>
+    <label>Тип заказа
+        <select class="form-select" name="type">
+            {% for key, title in [('all', 'Все заказы'), ('delivery', 'Доставка'), ('pickup', 'Самовывоз')] %}
+            <option value="{{ key }}" {% if order_type == key %}selected{% endif %}>{{ title }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    {% if preorder_only is defined %}
+    <label class="po-only" title="Заказы на конкретное время, как в графе «Предварит.» отчёта по заказам">
+        <input type="checkbox" name="preorder" value="1" {% if preorder_only %}checked{% endif %}>
+        Только предзаказы
+    </label>
+    {% else %}
+    <label>Номер заказа
+        <input class="form-control" type="search" name="number" value="{{ number }}" placeholder="Поиск">
+    </label>
+    {% endif %}
+    <button class="btn btn-primary" type="submit">Показать</button>
+</form>

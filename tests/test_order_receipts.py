@@ -1,0 +1,180 @@
+"""Заказы по чекам на временной базе, включая повторный импорт из отчёта."""
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+class OrderReceiptsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        spec = importlib.util.spec_from_file_location(
+            'receipt_test_app', Path(__file__).resolve().parents[1] / 'crm/app.py')
+        cls.module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.module
+        cls.addClassCleanup(sys.modules.pop, spec.name)
+        with patch.dict(os.environ, DATABASE_PATH=str(Path(tmp.name) / 'test.db'), CRM_DISABLE_SCHEDULER='1'):
+            spec.loader.exec_module(cls.module)
+        cls.app = cls.module.app
+        cls.app.testing = True
+        with cls.module.get_db() as conn:
+            cls.a = conn.execute('SELECT id FROM branches LIMIT 1').fetchone()[0]
+            cls.b = conn.execute("INSERT INTO branches(name) VALUES('Второй филиал')").lastrowid
+
+    def setUp(self):
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as session:
+            session.update(user_id=1, role='owner')
+        with self.module.get_db() as conn:
+            conn.execute('DELETE FROM orders_report')
+            conn.execute("UPDATE role_menu_permissions SET visible=0, branch_scope='own_only' "
+                         "WHERE role='admin' AND item_code='order_receipts'")
+        self.ingest('В пути')
+
+    def ingest(self, status):
+        csv = f"""Номер заказа;Подразделение;Время приема;Тип заказа;К оплате;Статус;Дата и время доставки;Телефон
+1012;Центр;29.12.2026 12:00;Доставка такси;1250,50;{status};30.12.2026 14:45;79000000001
+1013;Север;30.12.2026 08:10;С собой;980;Приготовлен;30.12.2026 09:15;79000000002
+1014;Другой;30.12.2026 09:20;Доставка;640;Отложен;30.12.2026 15:10;
+1012;Центр;30.12.2026 23:30;Доставка;540;Принят;31.12.2026 00:00;79000000003
+"""
+        rows, excluded = self.module._parse_orders_csv(csv.encode())
+        with self.module.get_db() as conn:
+            existing = set(map(tuple, conn.execute('SELECT order_number, substr(received_at,1,10) FROM orders_report')))
+            self.module._ingest_orders_rows(conn, rows, {'Центр': self.a, 'Север': self.b},
+                                            existing, 'test.csv', excluded_keys=excluded)
+            self.ids = [r[0] for r in conn.execute('SELECT id FROM orders_report ORDER BY order_number, received_at')]
+
+    def report(self, **filters):
+        response = self.client.get('/reports/order-receipts', query_string={'date': '2026-12-30', **filters})
+        self.assertEqual(response.status_code, 200)
+        return response.get_data(as_text=True)
+
+    def mark(self, index, printed):
+        return self.client.post(f'/reports/order-receipts/{self.ids[index]}/printed', json={'printed': printed})
+
+    def history(self, index):
+        return self.client.get(f'/reports/order-receipts/{self.ids[index]}/history')
+
+    def test_history_records_changes_once_in_reverse_order(self):
+        self.assertEqual(self.report().count('class="receipt-history"'), 3)
+        with self.client.session_transaction() as session:
+            session['full_name'] = 'Первый сотрудник'
+        self.mark(0, True)
+        self.mark(0, True)
+        self.ingest('В пути')
+        self.ingest('Выполнен')
+        self.ingest('Выполнен')
+        with self.client.session_transaction() as session:
+            session['full_name'] = 'Второй сотрудник'
+        self.mark(0, False)
+        with self.module.get_db() as conn:
+            conn.execute("""UPDATE order_receipt_history SET created_at='2026-12-30 18:23:45'
+                            WHERE order_id=? AND kind='unprinted'""", (self.ids[0],))
+        html = self.history(0).get_data(as_text=True)
+        self.assertEqual(html.count('<li class="event-'), 4)
+        self.assertEqual(html.count('event-status'), 2)
+        self.assertIn('01:23:45<small>31.12.2026', html)
+        labels = ['Отметка «Распечатано» снята', 'Второй сотрудник', 'В пути → Выполнен',
+                  'Отметка «Распечатано» поставлена', 'Первый сотрудник', '<strong>В пути</strong>']
+        positions = [html.index(label) for label in labels]
+        self.assertEqual(positions, sorted(positions))
+        other = self.history(1).get_data(as_text=True)
+        self.assertIn('Принят', other)
+        self.assertNotIn('Выполнен', other)
+        self.assertNotIn('сотрудник', other)
+
+    def test_order_without_history_and_first_status_change(self):
+        with self.module.get_db() as conn:
+            conn.execute('DELETE FROM order_receipt_history WHERE order_id=?', (self.ids[0],))
+        html = self.history(0).get_data(as_text=True)
+        self.assertIn('Пока нет записей', html)
+        self.assertIn('В пути', html)
+        self.assertNotIn('<time>', html)
+        self.ingest('Выполнен')
+        self.assertIn('В пути → Выполнен', self.history(0).get_data(as_text=True))
+        deleted = self.ids[0]
+        self.ingest('Отмена')
+        self.assertEqual(self.client.get(f'/reports/order-receipts/{deleted}/history').status_code, 404)
+        with self.module.get_db() as conn:
+            self.assertFalse(conn.execute('SELECT 1 FROM order_receipt_history WHERE order_id=?', (deleted,)).fetchone())
+
+    def test_delivery_day_order_and_filters(self):
+        html = self.report()
+        self.assertIn('href="/reports/order-receipts"', html)
+        self.assertEqual(html.count('class="receipt-grid receipt-row"'), 3)
+        self.assertLess(html.index('>1013</strong>'), html.index('>1012</strong>'))
+        self.assertIn('+7-900-000-0001', html)
+        self.assertIn('1 250,50 ₽', html)
+        self.assertIn('14:45', html)
+        self.assertNotIn('+7-900-000-0003', html)
+        self.assertIn('В пути', html)
+        self.assertIn('Отложен', html)
+        pickup = self.report(type='pickup', list=1)
+        self.assertIn('Самовывоз', pickup)
+        self.assertNotIn('Доставка', pickup)
+        self.assertIn('Приготовлен', pickup)
+        self.assertNotIn('Приготовлен', self.report(type='delivery'))
+        self.assertNotIn('>1012</strong>', self.report(number='13'))
+        self.assertIn('Заказов по выбранным условиям нет', self.report(branch_ids='unknown'))
+
+    def test_pending_pages_and_counts_across_all_orders(self):
+        with self.module.get_db() as conn:
+            conn.executemany("""INSERT INTO orders_report
+                (order_number, branch_raw, branch_id, received_at, delivery_at, order_type)
+                VALUES (?, 'Центр', ?, '2026-12-30 12:30:00', '2026-12-30 19:00:00', 'Самовывоз')""",
+                [(str(2000 + i), self.a) for i in range(151)])
+        self.mark(2, True)
+        html = self.report(print='pending', type='pickup', page=2)
+        self.assertEqual(html.count('class="receipt-grid receipt-row"'), 1)
+        self.assertIn('>2150</strong>', html)
+        self.assertIn('data-count="all">152</b>', html)
+        self.assertIn('data-count="printed">1</b>', html)
+        self.assertIn('data-count="pending">151</b>', html)
+
+    def test_mark_survives_sync_and_is_specific_to_order(self):
+        self.assertEqual(self.mark(0, True).get_json(), {'printed': True})
+        self.assertEqual(self.mark(0, True).status_code, 200)
+        self.ingest('Выполнен')
+        printed = self.report(print='printed')
+        self.assertIn('aria-pressed="true"', printed)
+        self.assertIn('Выполнен', printed)
+        self.assertNotIn('>1013</strong>', printed)
+        self.assertNotIn('>1012</strong>', self.report(print='pending'))
+        self.assertNotIn('>1012</strong>', self.report(date='2026-12-31', print='printed'))
+        self.assertEqual(self.mark(0, False).get_json(), {'printed': False})
+        self.assertIn('Распечатанных чеков пока нет', self.report(print='printed'))
+        self.ingest('Отмена')
+        self.assertNotIn('>1012</strong>', self.report())
+
+    def test_permissions_cover_read_and_write(self):
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.a])
+        self.assertEqual(self.client.get('/reports/order-receipts').status_code, 302)
+        self.assertEqual(self.mark(0, True).status_code, 302)
+        self.assertEqual(self.history(0).status_code, 302)
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE role_menu_permissions SET visible=1 WHERE role='admin' AND item_code='order_receipts'")
+        html = self.report(branch_ids=[self.a, self.b])
+        self.assertIn('>1012</strong>', html)
+        self.assertNotIn('Второй филиал', html)
+        self.assertNotIn('>1013</strong>', html)
+        self.assertNotIn('>1014</strong>', html)
+        self.assertEqual(self.mark(0, 'false').status_code, 400)
+        self.assertEqual(self.mark(0, True).status_code, 200)
+        self.assertEqual(self.history(0).status_code, 200)
+        self.assertEqual(self.history(2).status_code, 404)
+        self.assertEqual(self.history(3).status_code, 404)
+        self.assertEqual(self.mark(2, True).status_code, 404)
+        self.assertEqual(self.mark(3, True).status_code, 404)
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE role_menu_permissions SET branch_scope='own_default' "
+                         "WHERE role='admin' AND item_code='order_receipts'")
+        self.assertIn('>1013</strong>', self.report(branch_ids=self.b))
+        self.assertEqual(self.mark(2, True).status_code, 200)
+        self.assertEqual(self.mark(3, True).status_code, 404)

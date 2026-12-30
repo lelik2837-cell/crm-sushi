@@ -335,7 +335,7 @@
                 </li>
                 {% endif %}
                 {% if group_has_visible_item('reports') %}
-                {% set reports_active = request.endpoint in ('reports', 'preorders_report', 'shifts_archive', 'rfm_analysis', 'expenses_report', 'cash_flow_report', 'wait_time_report', 'purchases', 'report_reconciliation', 'reconciliation_cashless', 'pnl_report', 'pnl_settings_save', 'change_settings', 'call_center', 'contact_center_report', 'dialogs_report') or (request.endpoint and (request.endpoint.startswith('bank') or 'purchases_import' in (request.endpoint or ''))) %}
+                {% set reports_active = request.endpoint in ('reports', 'preorders_report', 'order_receipts', 'shifts_archive', 'rfm_analysis', 'expenses_report', 'cash_flow_report', 'wait_time_report', 'purchases', 'report_reconciliation', 'reconciliation_cashless', 'pnl_report', 'pnl_settings_save', 'change_settings', 'call_center', 'contact_center_report', 'dialogs_report') or (request.endpoint and (request.endpoint.startswith('bank') or 'purchases_import' in (request.endpoint or ''))) %}
                 <li class="nav-item dropdown">
                     <a class="nav-link dropdown-toggle {% if reports_active %}active{% endif %}"
                        href="#" data-bs-toggle="dropdown" aria-expanded="false">
@@ -360,6 +360,13 @@
                         <li>
                             <a class="dropdown-item {% if request.endpoint=='preorders_report' %}active{% endif %}" href="{{ url_for('preorders_report') }}">
                                 <i class="bi bi-calendar2-week me-2"></i>Предзаказы
+                            </a>
+                        </li>
+                        {% endif %}
+                        {% if item_visible('order_receipts') %}
+                        <li>
+                            <a class="dropdown-item {% if request.endpoint=='order_receipts' %}active{% endif %}" href="{{ url_for('order_receipts') }}">
+                                <i class="bi bi-printer me-2"></i>Заказы по чекам
                             </a>
                         </li>
                         {% endif %}

@@ -1,0 +1,152 @@
+.receipts .po-filters > label:last-of-type { flex: 1; max-width: 330px; }
+.receipts .po-filters .form-select { padding-right: 36px; }
+.receipt-tools { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+.receipt-tools b { margin-left: 4px; }
+.receipt-grid {
+    display: grid;
+    grid-template-columns: minmax(95px, 1fr) minmax(142px, 1.6fr) 1.1fr 1fr 1fr 1.2fr 146px;
+    gap: 14px;
+    align-items: center;
+    padding: 16px 22px;
+    overflow-wrap: anywhere;
+}
+.receipt-heading {
+    background: #fcfcfd;
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: .5px;
+    text-transform: uppercase;
+    color: #757c90;
+    padding-block: 13px;
+}
+.receipt-heading span:last-child { text-align: center; }
+.receipt-row { border-top: 1px solid var(--sn-line); }
+.receipt-row:hover { background: #fcfcfe; }
+.receipt-number { font-size: 28px; line-height: 1.1; letter-spacing: -1px; }
+.receipt-contact a { font-weight: 600; color: inherit; text-decoration: none; }
+.receipt-contact a:hover { color: var(--sn-accent); }
+.receipt-contact small { display: block; margin-top: 3px; color: var(--sn-muted); }
+.receipt-type { font-size: 13px; }
+.receipt-type i, .receipt-row time i { color: var(--sn-muted); margin-right: 4px; }
+.receipt-row time, .receipt-amount { font-size: 15px; font-weight: 650; }
+.receipt-row time i { font-size: 13px; }
+.receipt-row .sn-badge { justify-self: start; white-space: normal; font-size: 12px; padding: 5px 9px; }
+.receipts .receipt-mark { background: white; color: #555c70; border: 1px solid #dfe2e9; white-space: nowrap; }
+.receipt-mark i { margin-right: 5px; }
+.receipt-mark[aria-pressed=true] .bi-square, .receipt-mark[aria-pressed=false] .bi-check-square-fill { display: none; }
+.receipts .receipt-mark[aria-pressed=true] { color: #247250; background: #eaf6ef; border-color: #b8e2ca; }
+.receipts .receipt-mark:hover { border-color: currentColor; }
+@media (max-width: 1050px) {
+    .receipt-grid { grid-template-columns: 1fr 1.6fr 1.3fr 1fr 1fr 1.1fr 137px; gap: 9px; padding-inline: 14px; }
+    .receipt-contact { font-size: 13px; }
+    .receipt-type i, .receipt-row time i { display: none; }
+}
+@media (min-width: 851px) and (max-width: 1130px) {
+    .receipts .po-filters > label:last-of-type { grid-column: span 2; max-width: none; }
+}
+@media (max-width: 850px) {
+    .receipts .po-filters .btn-primary { grid-column: 1 / -1; }
+}
+@media (max-width: 900px) {
+    .receipt-heading { display: none; }
+    .receipt-row {
+        grid-template-columns: minmax(80px, 1fr) 1.6fr 1.2fr 146px;
+        grid-template-areas: "number contact amount mark" "number type time status";
+        gap: 6px 14px;
+    }
+    .receipt-row:first-of-type { border-top: 0; }
+    .receipt-number { grid-area: number; }
+    .receipt-contact { grid-area: contact; align-self: start; }
+    .receipt-type { grid-area: type; }
+    .receipt-amount { grid-area: amount; }
+    .receipt-row time { grid-area: time; }
+    .receipt-row time i { display: inline; }
+    .receipt-row .sn-badge { grid-area: status; justify-self: center; }
+    .receipt-mark { grid-area: mark; }
+}
+@media (max-width: 600px) {
+    .receipts .sn-header { flex-direction: row; gap: 6px; }
+    .receipts .sn-header h1 { font-size: 23px; }
+    .receipts #receipt-refresh { padding: 8px; }
+    .receipt-tools { flex-direction: column; align-items: end; }
+    .receipt-tools .po-switch { width: 100%; }
+    .receipt-tools .btn { flex: 1 auto; padding: 8px 2px; font-size: 11px; }
+    .receipt-tools b { margin-left: 1px; }
+    .receipt-row {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas: "number mark" "contact status" "type time" "amount time";
+        gap: 7px 10px;
+    }
+    .receipt-contact { padding: 0; }
+    .receipt-row .sn-badge { justify-self: end; max-width: 130px; }
+    .receipt-type i { display: inline; }
+    .receipt-row time { justify-self: end; font-size: 18px; }
+    .receipts .receipt-mark { padding: 9px; }
+}
+
+@media (max-width: 360px) {
+    .receipts #receipt-refresh span { display: none; }
+    .receipts .receipt-contact { font-size: 12px; }
+    .receipts .po-filters > label:last-of-type { max-width: none; }
+    .receipt-tools .btn { font-size: 10px; }
+}
+
+.receipt-number strong { display: block; }
+.receipt-history {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 0;
+    margin: 3px 0 -5px;
+    font-size: 12px;
+    line-height: 1.3;
+    letter-spacing: normal;
+    font-weight: 550;
+    border: none;
+    background: transparent;
+    color: #656d84;
+}
+.receipt-history:hover, .receipt-history:focus-visible { color: var(--sn-accent); }
+#receipt-dialog { width: min(530px, calc(100% - 28px)); color: var(--sn-ink); overflow-wrap: anywhere; }
+#receipt-dialog[open] { display: flex; flex-direction: column; }
+#receipt-dialog .sn-modal-head { margin-bottom: 16px; }
+#receipt-events { overflow-y: auto; overscroll-behavior: contain; }
+.receipt-summary {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+    border-radius: 9px;
+    background: var(--sn-soft);
+    font-weight: 600;
+    font-size: 13px;
+    padding: 12px 14px;
+}
+.receipt-summary i { margin-right: 5px; }
+.receipt-timeline { list-style: none; padding: 0; margin: 6px 0 14px; }
+.receipt-timeline li {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--sn-line);
+    font-size: 13px;
+}
+.receipt-timeline i {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #edf2fc;
+    color: #48699e;
+}
+.receipt-timeline .event-printed i { background: #eaf6ef; color: #247250; }
+.receipt-timeline .event-unprinted i { background: #fbeef1; color: #b1324a; }
+.receipt-timeline time { text-align: right; font-weight: 600; }
+.receipt-timeline small { display: block; color: #697086; font-weight: 400; font-size: 12px; margin-top: 3px; }
+@media (max-width: 420px) {
+    .receipt-timeline li { gap: 8px; }
+    .receipt-timeline i { width: 26px; height: 26px; }
+}

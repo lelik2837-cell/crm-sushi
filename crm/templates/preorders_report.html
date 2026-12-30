@@ -19,40 +19,7 @@
             {% endfor %}
         </div>
     </header>
-    <form class="sn-panel po-filters" id="po-filters" method="get">
-        <div>
-            <label for="po-day">Дата</label>
-            <div class="po-date">
-                <button type="button" class="btn btn-light" data-step="-1" aria-label="Предыдущий день"><i class="bi bi-chevron-left"></i></button>
-                <input class="form-control" type="date" name="date" id="po-day" value="{{ day }}" required>
-                <button type="button" class="btn btn-light" data-step="1" aria-label="Следующий день"><i class="bi bi-chevron-right"></i></button>
-            </div>
-        </div>
-        <label>Группировка
-            <select class="form-select" name="time_by">
-                <option value="delivery" {% if time_by == 'delivery' %}selected{% endif %}>По времени доставки</option>
-                <option value="received" {% if time_by == 'received' %}selected{% endif %}>По времени приёма</option>
-            </select>
-        </label>
-        <div>
-            <label for="po-branch-btn">Филиалы</label>
-            {% with bs_id='po-branch', bs_empty_label='Все филиалы' if session.role == 'owner' else 'Свои филиалы' %}
-                {% include '_branch_selector.html' %}
-            {% endwith %}
-        </div>
-        <label>Тип заказа
-            <select class="form-select" name="type">
-                {% for key, title in [('all', 'Все заказы'), ('delivery', 'Доставка'), ('pickup', 'Самовывоз')] %}
-                <option value="{{ key }}" {% if order_type == key %}selected{% endif %}>{{ title }}</option>
-                {% endfor %}
-            </select>
-        </label>
-        <label class="po-only" title="Заказы на конкретное время, как в графе «Предварит.» отчёта по заказам">
-            <input type="checkbox" name="preorder" value="1" {% if preorder_only %}checked{% endif %}>
-            Только предзаказы
-        </label>
-        <button class="btn btn-primary" type="submit">Показать</button>
-    </form>
+    {% include '_order_report_filters.html' %}
 
     {% if not columns %}
     <div class="sn-panel sn-empty">Нет доступных филиалов в выборке. Проверьте выбор филиалов и права доступа.</div>
@@ -171,37 +138,5 @@
 </section>
 {% endblock %}
 {% block scripts %}
-<script>
-(() => {
-    const form = document.getElementById('po-filters');
-    document.querySelectorAll('.po-switch input').forEach(input => {
-        input.addEventListener('change', () => form.requestSubmit());
-    });
-    const day = form.elements.date;
-    const picker = window.flatpickr && flatpickr(day, {
-        altInput: true, altFormat: 'd.m.Y', dateFormat: 'Y-m-d', disableMobile: true
-    });
-    if (picker) picker.altInput.setAttribute('aria-label', 'Дата');
-    form.querySelectorAll('[data-step]').forEach(button => {
-        button.addEventListener('click', () => {
-            const step = Number(button.dataset.step);
-            if (picker) {
-                const next = new Date(picker.selectedDates[0]);
-                next.setDate(next.getDate() + step);
-                picker.setDate(next);
-            } else {
-                day.stepUp(step);
-            }
-            form.requestSubmit();
-        });
-    });
-    const key = 'preorders-scroll';
-    form.addEventListener('submit', () => sessionStorage.setItem(key, window.scrollY));
-    const scroll = sessionStorage.getItem(key);
-    if (scroll !== null) {
-        sessionStorage.removeItem(key);
-        window.scrollTo(0, Number(scroll));
-    }
-})();
-</script>
+<script src="{{ url_for('static', filename='order_report_filters.js') }}"></script>
 {% endblock %}

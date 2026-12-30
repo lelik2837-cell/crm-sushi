@@ -1,0 +1,64 @@
+<div class="receipt-tools">
+    <div class="po-switch" role="group" aria-label="Печать чеков">
+        {% for key, label in [('all', 'Все'), ('pending', 'Без отметки'), ('printed', 'Распечатано')] %}
+        <input type="radio" class="btn-check" name="print" id="print-{{ key }}" value="{{ key }}"
+               form="po-filters" {% if state == key %}checked{% endif %}>
+        <label class="btn" for="print-{{ key }}">{{ label }} <b data-count="{{ key }}">{{ counts[key] }}</b></label>
+        {% endfor %}
+    </div>
+    <span class="sn-muted sn-small">Обновлено в {{ now().strftime('%H:%M') }}</span>
+</div>
+{% if rows %}
+<div class="sn-panel flush">
+    <div class="receipt-grid receipt-heading" aria-hidden="true">
+        <span>Заказ</span><span>Телефон / Филиал</span><span>Тип заказа</span>
+        <span>Сумма</span><span>Время</span><span>Статус</span><span>Чек</span>
+    </div>
+    {% for r in rows %}
+    {% set status = (r.status or '')|lower %}
+    {% set color = 'green' if status == 'выполнен' else 'orange' if status == 'отложен' else 'blue' if status else '' %}
+    <article class="receipt-grid receipt-row" aria-label="Заказ № {{ r.order_number }}">
+        <div class="receipt-number">
+            <strong>{{ r.order_number }}</strong>
+            <button type="button" class="receipt-history" aria-haspopup="dialog"
+                    aria-label="История заказа № {{ r.order_number }}"
+                    data-url="{{ url_for('order_receipt_history', order_id=r.id) }}">
+                <i class="bi bi-clock-history"></i> История
+            </button>
+        </div>
+        <div class="receipt-contact">
+            {% if r.phone %}<a href="tel:{{ r.phone }}">{{ r.phone|phone_fmt }}</a>{% else %}—{% endif %}
+            <small>{{ branch_names.get(r.branch_id, r.branch_raw) }}</small>
+        </div>
+        <span class="receipt-type">
+            {% if r.pickup %}<i class="bi bi-bag-check"></i> Самовывоз
+            {% elif r.delivery %}<i class="bi bi-truck"></i> Доставка
+            {% else %}—{% endif %}
+        </span>
+        <strong class="receipt-amount">{{ r.amount|money_cents }} ₽</strong>
+        <time datetime="{{ r.delivery_at[11:16] }}" title="{{ 'Время выдачи' if r.pickup else 'Время доставки' }}">
+            <i class="bi bi-clock"></i> {{ r.delivery_at[11:16] }}
+        </time>
+        <span class="sn-badge {{ color }}">{{ r.status or 'Нет статуса' }}</span>
+        <button class="btn receipt-mark" type="button" id="receipt-{{ r.id }}"
+                data-url="{{ url_for('set_receipt_printed', order_id=r.id) }}"
+                aria-label="Распечатано, заказ № {{ r.order_number }}"
+                aria-pressed="{{ 'true' if r.receipt_printed else 'false' }}">
+            <i class="bi bi-square"></i><i class="bi bi-check-square-fill"></i> Распечатано
+        </button>
+    </article>
+    {% endfor %}
+    {% if pages > 1 %}
+    <nav class="sn-pagination" aria-label="Страницы заказов">
+        <button type="submit" form="po-filters" name="page" value="{{ page - 1 }}" class="btn btn-light" {% if page == 1 %}disabled{% endif %}>Назад</button>
+        <span>{{ page }} из {{ pages }}</span>
+        <button type="submit" form="po-filters" name="page" value="{{ page + 1 }}" class="btn btn-light" {% if page == pages %}disabled{% endif %}>Далее</button>
+    </nav>
+    {% endif %}
+</div>
+{% else %}
+<div class="sn-panel sn-empty">
+    <i class="bi bi-{{ 'check2-circle' if counts.all and state == 'pending' else 'receipt' }}"></i>
+    <h3>{% if not counts.all %}Заказов по выбранным условиям нет{% elif state == 'pending' %}Все чеки распечатаны{% else %}Распечатанных чеков пока нет{% endif %}</h3>
+</div>
+{% endif %}
