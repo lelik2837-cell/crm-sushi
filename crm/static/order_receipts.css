@@ -31,6 +31,8 @@
 .receipt-row time, .receipt-amount { font-size: 15px; font-weight: 650; }
 .receipt-row time i { font-size: 13px; }
 .receipt-row .sn-badge { justify-self: start; white-space: normal; font-size: 12px; padding: 5px 9px; }
+.receipt-row .sn-badge.ready { background: #f3e8ff; color: #7925ad; }
+.receipt-row .sn-badge.transit { background: #e0f2fe; color: #075d9c; }
 .receipts .receipt-mark { background: white; color: #555c70; border: 1px solid #dfe2e9; white-space: nowrap; }
 .receipt-mark i { margin-right: 5px; }
 .receipt-mark[aria-pressed=true] .bi-square, .receipt-mark[aria-pressed=false] .bi-check-square-fill { display: none; }

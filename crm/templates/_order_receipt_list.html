@@ -14,9 +14,10 @@
         <span>Заказ</span><span>Телефон / Филиал</span><span>Тип заказа</span>
         <span>Сумма</span><span>Время</span><span>Статус</span><span>Чек</span>
     </div>
+    {% set colors = {'приготовлен': 'ready', 'в пути': 'transit', 'выполнен': 'green', 'отложен': 'orange'} %}
     {% for r in rows %}
-    {% set status = (r.status or '')|lower %}
-    {% set color = 'green' if status == 'выполнен' else 'orange' if status == 'отложен' else 'blue' if status else '' %}
+    {% set status = (r.status or '')|trim|lower %}
+    {% set color = colors.get(status, 'blue' if status else '') %}
     <article class="receipt-grid receipt-row" aria-label="Заказ № {{ r.order_number }}">
         <div class="receipt-number">
             <strong>{{ r.order_number }}</strong>
