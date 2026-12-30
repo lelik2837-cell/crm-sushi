@@ -2469,6 +2469,37 @@ def init_db():
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_order_receipt_history ON order_receipt_history(order_id, id);
+            -- Отмены нужны только в чеках, в выручку и остальные отчёты не входят.
+            CREATE TABLE IF NOT EXISTS cancelled_receipts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_number TEXT NOT NULL,
+                received_day TEXT NOT NULL,
+                delivery_at TEXT NOT NULL,
+                branch_raw TEXT NOT NULL,
+                branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+                phone TEXT,
+                order_type TEXT,
+                amount REAL,
+                status TEXT NOT NULL DEFAULT 'Отменён',
+                receipt_printed INTEGER NOT NULL DEFAULT 0,
+                receipt_printed_cents INTEGER,
+                import_batch_id INTEGER REFERENCES orders_import_batches(id) ON DELETE CASCADE,
+                UNIQUE(order_number, received_day)
+            );
+            CREATE INDEX IF NOT EXISTS idx_cancelled_receipts_delivery ON cancelled_receipts(delivery_at);
+            CREATE TABLE IF NOT EXISTS cancelled_receipt_history (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER NOT NULL REFERENCES cancelled_receipts(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                previous_status TEXT,
+                status TEXT,
+                user_id INTEGER,
+                user_name TEXT,
+                amount_cents INTEGER,
+                previous_amount_cents INTEGER,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_cancelled_receipt_history ON cancelled_receipt_history(order_id, id);
             CREATE TRIGGER IF NOT EXISTS order_receipt_initial_status
             AFTER INSERT ON orders_report WHEN NEW.status IS NOT NULL
             BEGIN
@@ -8222,6 +8253,8 @@ def branches():
         branches_raw = [r[0] for r in conn.execute('''
             SELECT branch_raw FROM orders_report
             UNION
+            SELECT branch_raw FROM cancelled_receipts
+            UNION
             SELECT branch_raw FROM guest_reviews
             ORDER BY branch_raw
         ''').fetchall()]
@@ -8316,10 +8349,12 @@ def save_branch_raw_mapping():
                     (raw, int(bid))
                 )
                 conn.execute('UPDATE orders_report SET branch_id=? WHERE branch_raw=?', (int(bid), raw))
+                conn.execute('UPDATE cancelled_receipts SET branch_id=? WHERE branch_raw=?', (int(bid), raw))
                 conn.execute('UPDATE guest_reviews SET branch_id=? WHERE branch_raw=?', (int(bid), raw))
             else:
                 conn.execute('DELETE FROM branch_raw_map WHERE branch_raw=?', (raw,))
                 conn.execute('UPDATE orders_report SET branch_id=NULL WHERE branch_raw=?', (raw,))
+                conn.execute('UPDATE cancelled_receipts SET branch_id=NULL WHERE branch_raw=?', (raw,))
                 conn.execute('UPDATE guest_reviews SET branch_id=NULL WHERE branch_raw=?', (raw,))
         conn.commit()
     flash('Сопоставление подразделений сохранено', 'success')
@@ -12673,6 +12708,8 @@ def api_orders_webhook(token):
             conn.commit()
             return jsonify({'ok': False, 'error': 'invalid token'}), 401
 
+        # При сбое сохраняем лог, но не частично перенесённые чеки.
+        conn.execute('SAVEPOINT orders_ingest')
         try:
             frows, excluded_keys = _parse_orders_csv(body_bytes)
             if not frows and not excluded_keys:
@@ -12691,8 +12728,13 @@ def api_orders_webhook(token):
                 conn, frows, branch_map, existing_keys, filename, excluded_keys=excluded_keys
             )
 
-            unmapped = sorted(set(r['branch_raw'] for r in frows) - set(branch_map))
+            cancelled_rows = [r for r in excluded_keys.values() if r]
+            raw_names = {r['branch_raw'] for r in frows}
+            raw_names.update(r['branch_raw'] for r in cancelled_rows if r['branch_raw'])
+            unmapped = sorted(raw_names - set(branch_map))
             status = f'импортировано {imported}, обновлено {updated} из {len(frows)} строк'
+            if cancelled_rows:
+                status += f', отмен в выгрузке {len(cancelled_rows)}'
             if removed:
                 status += f', удалено (отмена/возврат) {removed}'
             if unmapped:
@@ -12702,6 +12744,7 @@ def api_orders_webhook(token):
             conn.commit()
             return jsonify({'ok': True, 'imported': imported, 'updated': updated, 'removed': removed, 'rows': len(frows)})
         except Exception as e:
+            conn.execute('ROLLBACK TO orders_ingest')
             conn.execute('UPDATE api_orders_log SET status=? WHERE id=?',
                          (f'ошибка: {str(e)[:200]}', log_id))
             conn.commit()
@@ -17750,7 +17793,8 @@ def _orders_csv_col(header, *names):
 # отдельный финальный статус, дублирующий обычный «Выполнен», не нужен отдельно).
 # Заказы с любым другим статусом (Принят/В пути/Приготовлен/Выполнен/Отложен/
 # Сайт (оператор) и т.п.) показываются как есть — фильтр «включающий по умолчанию».
-_ORDERS_EXCLUDED_STATUSES = {'отмена', 'возврат', 'выполнен (завершен)'}
+_ORDER_CANCEL_STATUSES = {'отмена', 'отменен', 'отменено', 'отменен клиентом', 'заказ отменен'}
+_ORDERS_EXCLUDED_STATUSES = _ORDER_CANCEL_STATUSES | {'возврат', 'выполнен (завершен)'}
 
 
 def _norm_status(s):
@@ -17772,7 +17816,7 @@ def _parse_orders_csv(file_bytes):
     lines = text.splitlines()
     header_idx = next((i for i, l in enumerate(lines) if 'Номер заказа' in l), None)
     if header_idx is None:
-        return []
+        return [], {}
 
     reader = csv.reader(lines[header_idx:], delimiter=';')
     header = next(reader)
@@ -17811,7 +17855,7 @@ def _parse_orders_csv(file_bytes):
     # просто пропустить эту строку — иначе отменённый/возвращённый заказ навсегда
     # застревает в отчёте под своим последним «живым» статусом и его сумма
     # продолжает считаться в выручке. Удаление — в _ingest_orders_rows.
-    excluded_keys = []
+    excluded_keys = {}
     for row in reader:
         received_raw = cell(row, idx_received)
         if not received_raw:
@@ -17829,9 +17873,11 @@ def _parse_orders_csv(file_bytes):
         # в orders_report и в выручке.
         if len(order_number) > 1 and order_number[0] in 'TtТт' and order_number[1:].isdigit():
             order_number = order_number[1:]
-        if _norm_status(cell(row, idx_status)) in _ORDERS_EXCLUDED_STATUSES:
-            excluded_keys.append((order_number, dt.strftime('%Y-%m-%d')))
-            continue  # Отмена/Возврат/Выполнен (завершён) — не показываем (см. _ORDERS_EXCLUDED_STATUSES)
+        status = _norm_status(cell(row, idx_status))
+        key = (order_number, dt.strftime('%Y-%m-%d'))
+        if status in _ORDERS_EXCLUDED_STATUSES and status not in _ORDER_CANCEL_STATUSES:
+            excluded_keys.setdefault(key, None)
+            continue
         amount_raw = cell(row, idx_amount).replace(' ', '').replace(',', '.')
         try:
             amount = float(amount_raw) if amount_raw else 0.0
@@ -17850,6 +17896,11 @@ def _parse_orders_csv(file_bytes):
                 delivery_at = datetime.strptime(delivery_plan_raw, '%d.%m.%Y %H:%M').strftime('%Y-%m-%d %H:%M:%S')
             except ValueError:
                 delivery_at = None
+        if status in _ORDER_CANCEL_STATUSES:
+            excluded_keys[key] = dict(branch_raw=cell(row, idx_branch), delivery_at=delivery_at, received_at=dt.isoformat(' '),
+                                      phone=cell(row, idx_phone), order_type=type_raw,
+                                      amount=amount if amount_raw else None)
+            continue
         if not delivery_at:
             delivery_at = dt.strftime('%Y-%m-%d %H:%M:%S')
 
@@ -17881,6 +17932,73 @@ def _orders_row_hash(r):
     return hashlib.md5(key.encode('utf-8')).hexdigest()
 
 
+_RECEIPT_EVENT_FIELDS = ('kind, previous_status, status, user_id, user_name, amount_cents, '
+                         'previous_amount_cents, created_at')
+
+
+def _archive_cancelled_receipt(conn, key, row, branch_map, batch_id):
+    """Сохраняем отметку и историю до каскадного удаления заказа из отчёта."""
+    archived = conn.execute('SELECT * FROM cancelled_receipts WHERE order_number=? AND received_day=?',
+                            key).fetchone()
+    old = archived or conn.execute("""
+        SELECT id, branch_raw, branch_id, delivery_at, phone, order_type, amount, status,
+               receipt_printed, receipt_printed_cents FROM orders_report
+        WHERE order_number=? AND substr(received_at,1,10)=?
+    """, key).fetchone()
+    prev = dict(old) if old else {}
+    raw = row['branch_raw'] or prev.get('branch_raw') or '—'
+    branch_id = branch_map.get(raw, prev.get('branch_id') if raw == prev.get('branch_raw') else None)
+    result = conn.execute("""
+        INSERT INTO cancelled_receipts
+            (order_number, received_day, branch_raw, branch_id, delivery_at, phone, order_type,
+             amount, receipt_printed, receipt_printed_cents, import_batch_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(order_number, received_day) DO UPDATE SET
+            branch_raw=excluded.branch_raw, branch_id=excluded.branch_id, delivery_at=excluded.delivery_at,
+            phone=excluded.phone, order_type=excluded.order_type, amount=excluded.amount,
+            import_batch_id=excluded.import_batch_id
+    """, (*key, raw, branch_id, row['delivery_at'] or prev.get('delivery_at') or row['received_at'],
+          row['phone'] or prev.get('phone'), _normalize_order_type(row['order_type'] or prev.get('order_type')),
+          row['amount'] if row['amount'] is not None else prev.get('amount', 0),
+          prev.get('receipt_printed', 0), prev.get('receipt_printed_cents'), batch_id))
+    if archived:
+        return
+    archive_id = result.lastrowid
+    if old:
+        conn.execute(f"""
+            INSERT INTO cancelled_receipt_history(order_id, {_RECEIPT_EVENT_FIELDS})
+            SELECT ?, {_RECEIPT_EVENT_FIELDS} FROM order_receipt_history WHERE order_id=? ORDER BY id
+        """, (archive_id, old['id']))
+    conn.execute("""
+        INSERT INTO cancelled_receipt_history(order_id, kind, previous_status, status)
+        VALUES (?, 'status', ?, 'Отменён')
+    """, (archive_id, prev.get('status')))
+
+
+def _restore_cancelled_receipt(conn, key, import_hash, status):
+    archived = conn.execute("""
+        SELECT id, receipt_printed, receipt_printed_cents FROM cancelled_receipts
+        WHERE order_number=? AND received_day=?
+    """, key).fetchone()
+    if not archived:
+        return
+    order_id = conn.execute('SELECT id FROM orders_report WHERE import_hash=?', (import_hash,)).fetchone()[0]
+    # Новая строка уже получила начальное событие от триггера. Заменяем его
+    # полной историей с переходом из отмены в актуальный статус.
+    conn.execute('UPDATE orders_report SET receipt_printed=?, receipt_printed_cents=? WHERE id=?',
+                 (archived['receipt_printed'], archived['receipt_printed_cents'], order_id))
+    conn.execute('DELETE FROM order_receipt_history WHERE order_id=?', (order_id,))
+    conn.execute(f"""
+        INSERT INTO order_receipt_history(order_id, {_RECEIPT_EVENT_FIELDS})
+        SELECT ?, {_RECEIPT_EVENT_FIELDS} FROM cancelled_receipt_history WHERE order_id=? ORDER BY id
+    """, (order_id, archived['id']))
+    conn.execute("""
+        INSERT INTO order_receipt_history(order_id, kind, previous_status, status)
+        VALUES (?, 'status', 'Отменён', ?)
+    """, (order_id, status))
+    conn.execute('DELETE FROM cancelled_receipts WHERE id=?', (archived['id'],))
+
+
 def _ingest_orders_rows(conn, frows, branch_map, existing_keys, filename, created_by=None, excluded_keys=None):
     """Загружает уже разобранные строки заказов (формат _parse_orders_csv) в orders_report.
     Общая логика для ручной загрузки файла (orders_report_import) и вебхука (api_orders_webhook) —
@@ -17889,7 +18007,7 @@ def _ingest_orders_rows(conn, frows, branch_map, existing_keys, filename, create
     branch_raw импортируются с branch_id=NULL (сопоставить можно позже на странице «Филиалы»).
     existing_keys — множество уже известных (order_number, date), мутируется на месте для
     подсчёта новых/обновлённых при загрузке сразу нескольких файлов/батчей подряд.
-    excluded_keys — [(order_number, date), ...] заказов, пришедших в этой выгрузке со
+    excluded_keys — {(номер, дата приёма): данные отмены или None} для заказов со
     статусом из _ORDERS_EXCLUDED_STATUSES (Отмена/Возврат/Выполнен (завершён)): если такой
     заказ уже лежит в orders_report под старым «живым» статусом — удаляем его, иначе он
     навсегда застревает в отчёте и продолжает считаться в выручке. Применяется ДО upsert
@@ -17903,11 +18021,17 @@ def _ingest_orders_rows(conn, frows, branch_map, existing_keys, filename, create
     batch_id = cur.lastrowid
 
     removed = 0
-    for order_number, day in (excluded_keys or []):
-        key = (order_number, day)
+    live_keys = {(r['order_number'], r['received_at'][:10]) for r in frows} if excluded_keys else set()
+    for key, cancelled in (excluded_keys or {}).items():
+        if key in live_keys:
+            continue
+        if cancelled:
+            _archive_cancelled_receipt(conn, key, cancelled, branch_map, batch_id)
+        else:
+            conn.execute('DELETE FROM cancelled_receipts WHERE order_number=? AND received_day=?', key)
         dcur = conn.execute(
             'DELETE FROM orders_report WHERE order_number=? AND substr(received_at,1,10)=?',
-            (order_number, day)
+            key
         )
         if dcur.rowcount:
             removed += dcur.rowcount
@@ -17964,6 +18088,7 @@ def _ingest_orders_rows(conn, frows, branch_map, existing_keys, filename, create
             r['new_client'], r['status'], r['phone'], r['source_raw'], r['source'], batch_id, h
         ))
         if is_new:
+            _restore_cancelled_receipt(conn, key, h, r['status'])
             imported += 1
         else:
             updated += 1
@@ -20170,9 +20295,9 @@ def order_receipts():
 
 def _render_order_receipts(sheet):
     state = request.args.get('status')
-    if state not in ('transit', 'done', 'unprinted'):
+    if state not in ('transit', 'done', 'unprinted', 'cancelled'):
         state = 'active'
-    previous = request.args.get('return_status') if state == 'unprinted' else state
+    previous = request.args.get('return_status') if state in ('unprinted', 'cancelled') else state
     if previous not in ('transit', 'done'):
         previous = 'active'
     number = request.args.get('number', '').strip()
@@ -20200,7 +20325,10 @@ def _render_order_receipts(sheet):
             conn.create_function('receipt_phone', 1, _receipt_phone_digits)
             where.append('receipt_phone(phone) LIKE ?')
             params.append(phone + '%')
-        source = "FROM orders_report INDEXED BY idx_orders_report_delivery WHERE " + ' AND '.join(where)
+        conditions = ' AND '.join(where)
+        source = "FROM orders_report INDEXED BY idx_orders_report_delivery WHERE " + conditions
+        cancelled_source = "FROM cancelled_receipts WHERE " + conditions
+        cancelled = conn.execute("SELECT COUNT(*) " + cancelled_source, params).fetchone()[0]
         # SQLite lower() не приводит кириллицу к нижнему регистру. Используем
         # нормализацию дашборда, включая заказы без статуса в «В работе».
         conn.create_function('norm_status', 1, _norm_status)
@@ -20215,9 +20343,13 @@ def _render_order_receipts(sheet):
             {source}
         """, params).fetchone()
         # Заказы в пути входят также в общее число заказов в работе.
-        counts = dict(active=total - completed, transit=en_route, done=completed, unprinted=pending)
-        source += ' AND ' + {'active': f'NOT ({done})', 'transit': transit, 'done': done,
-                             'unprinted': unprinted}[state]
+        counts = dict(active=total - completed, transit=en_route, done=completed, unprinted=pending,
+                      cancelled=cancelled)
+        if state == 'cancelled':
+            source = cancelled_source
+        else:
+            source += ' AND ' + {'active': f'NOT ({done})', 'transit': transit, 'done': done,
+                                 'unprinted': unprinted}[state]
         page_size = 150
         pages = max(1, math.ceil(counts[state] / page_size))
         page = min(pages, max(1, request.args.get('page', 1, type=int)))
@@ -20259,18 +20391,21 @@ def order_receipt_history(order_id):
 def _render_receipt_history(order_id, sheet):
     with get_db() as conn:
         scope, ids = _receipt_access_scope(conn, sheet)
+        cancelled = request.args.get('cancelled') == '1'
+        orders, history = (('cancelled_receipts', 'cancelled_receipt_history') if cancelled
+                           else ('orders_report', 'order_receipt_history'))
         order = conn.execute(f"""
             SELECT order_number, status, receipt_printed, receipt_printed_cents,
-                   {_RECEIPT_CENTS_SQL} AS amount_cents FROM orders_report WHERE id=? AND {scope}
+                   {_RECEIPT_CENTS_SQL} AS amount_cents FROM {orders} WHERE id=? AND {scope}
         """, [order_id, *ids]).fetchone()
         if not order:
             abort(404)
-        events = conn.execute("""
+        events = conn.execute(f"""
             SELECT kind, previous_status, status, user_name, previous_amount_cents, amount_cents,
                    strftime('%d.%m.%Y %H:%M:%S', created_at, '+7 hours') AS local_time
-            FROM order_receipt_history WHERE order_id=? ORDER BY id DESC
+            FROM {history} WHERE order_id=? ORDER BY id DESC
         """, (order_id,)).fetchall()
-    return render_template('_order_receipt_history.html', order=order, events=events)
+    return render_template('_order_receipt_history.html', order=order, events=events, cancelled=cancelled)
 
 
 @app.post(_SHIFT_RECEIPTS_PATH + '/<int:order_id>/printed')
@@ -20450,6 +20585,7 @@ def orders_report_import():
                         (raw, int(bid))
                     )
                     conn.execute('UPDATE orders_report SET branch_id=? WHERE branch_raw=?', (int(bid), raw))
+                    conn.execute('UPDATE cancelled_receipts SET branch_id=? WHERE branch_raw=?', (int(bid), raw))
             conn.commit()
     else:
         files = [f for f in request.files.getlist('orders_file') if f and f.filename]
@@ -20476,8 +20612,9 @@ def orders_report_import():
     with get_db() as conn:
         branch_map = get_branch_raw_map(conn)
         all_raws = set()
-        for _, frows, _excl in parsed:
+        for _, frows, excluded in parsed:
             all_raws.update(r['branch_raw'] for r in frows)
+            all_raws.update(r['branch_raw'] for r in excluded.values() if r and r['branch_raw'])
         unmapped = sorted(all_raws - set(branch_map))
 
         if unmapped:
@@ -20494,7 +20631,7 @@ def orders_report_import():
             for er in conn.execute('SELECT order_number, received_at FROM orders_report').fetchall()
         )
 
-        total_imported = total_updated = total_rows = total_removed = 0
+        total_imported = total_updated = total_rows = total_removed = total_cancelled = 0
         for fname, frows, excluded_keys in parsed:
             imported, updated, removed = _ingest_orders_rows(
                 conn, frows, branch_map, existing_keys, fname,
@@ -20503,17 +20640,21 @@ def orders_report_import():
             total_imported += imported
             total_updated  += updated
             total_removed  += removed
-            total_rows     += len(frows)
+            total_rows     += len(frows) + len(excluded_keys)
+            total_cancelled += sum(r is not None for r in excluded_keys.values())
 
         conn.commit()
 
     parts = [f'Импортировано {total_imported} новых заказов']
     if total_updated:
         parts.append(f'обновлено: {total_updated}')
+    if total_cancelled:
+        parts.append(f'отмен в выгрузке: {total_cancelled}')
     if total_removed:
         parts.append(f'удалено (отмена/возврат): {total_removed}')
     suffix = f' из {len(parsed)} файлов' if len(parsed) > 1 else ''
-    flash(', '.join(parts) + f' (всего строк: {total_rows}{suffix})', 'success' if (total_imported or total_updated or total_removed) else 'warning')
+    changed = total_imported or total_updated or total_removed or total_cancelled
+    flash(', '.join(parts) + f' (всего строк: {total_rows}{suffix})', 'success' if changed else 'warning')
     return redirect(url_for('orders_report'))
 
 

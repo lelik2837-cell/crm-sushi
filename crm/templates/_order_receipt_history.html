@@ -1,6 +1,8 @@
 <div class="receipt-summary">
     <span>{{ order.status or 'Нет статуса' }}</span>
-    {% if order.receipt_printed and order.receipt_printed_cents != order.amount_cents %}
+    {% if cancelled %}
+    <span>{{ 'Чек был распечатан' if order.receipt_printed else 'Печать не нужна' }}</span>
+    {% elif order.receipt_printed and order.receipt_printed_cents != order.amount_cents %}
     <span class="receipt-warning">Заменить чек! {{ (order.receipt_printed_cents / 100)|money_cents }} ₽ → {{ (order.amount_cents / 100)|money_cents }} ₽</span>
     {% else %}
     <span><i class="bi bi-printer"></i> {{ 'Распечатано' if order.receipt_printed else 'Без отметки' }}</span>

@@ -7,6 +7,7 @@
         {% endfor %}
     </div>
     {% set only_unprinted = state == 'unprinted' %}
+    {% set only_cancelled = state == 'cancelled' %}
     <div class="receipt-check {{ 'pending' if counts.unprinted else 'ready' if counts.active or counts.done else 'empty' }}">
         <input type="radio" hidden form="po-filters" name="status" id="status-unprinted" value="unprinted"
                {% if only_unprinted %}checked{% endif %}>
@@ -17,13 +18,26 @@
             {% elif counts.active or counts.done %}
             <i class="bi bi-check-circle-fill"></i> Всё распечатано
             {% else %}
-            <i class="bi bi-receipt"></i> Нет заказов
+            <i class="bi bi-receipt"></i> {{ 'Нет чеков для печати' if counts.cancelled else 'Нет заказов' }}
             {% endif %}
         </span>
         {% if counts.unprinted or only_unprinted %}
         <button type="button" class="btn" id="receipt-check-toggle"
+                aria-label="{{ 'Назад к заказам' if only_unprinted else 'Показать заказы для печати' }}"
                 data-target="{{ previous if only_unprinted else 'unprinted' }}">
             {{ 'Назад' if only_unprinted else 'Показать' }}
+        </button>
+        {% endif %}
+    </div>
+    <div class="receipt-check {{ 'cancelled' if counts.cancelled or only_cancelled else 'empty' }}">
+        <input type="radio" hidden form="po-filters" name="status" id="status-cancelled" value="cancelled"
+               {% if only_cancelled %}checked{% endif %}>
+        <span role="status"><i class="bi bi-x-circle"></i> Отменено <b>{{ counts.cancelled }}</b></span>
+        {% if counts.cancelled or only_cancelled %}
+        <button type="button" class="btn" id="receipt-cancelled-toggle"
+                aria-label="{{ 'Назад к заказам' if only_cancelled else 'Показать отменённые заказы' }}"
+                data-target="{{ previous if only_cancelled else 'cancelled' }}">
+            {{ 'Назад' if only_cancelled else 'Показать' }}
         </button>
         {% endif %}
     </div>
@@ -35,7 +49,7 @@
         <span>Заказ</span><span>Телефон / Филиал</span><span>Тип заказа</span>
         <span>Сумма</span><span>Время</span><span>Статус</span><span>Чек</span>
     </div>
-    {% set colors = {'приготовлен': 'ready', 'в пути': 'transit', 'выполнен': 'green', 'отложен': 'orange'} %}
+    {% set colors = {'приготовлен': 'ready', 'в пути': 'transit', 'выполнен': 'green', 'отложен': 'orange', 'отменён': 'cancelled'} %}
     {% for r in rows %}
     {% set status = (r.status or '')|trim|lower %}
     {% set color = colors.get(status, 'blue' if status else '') %}
@@ -44,7 +58,7 @@
             <strong>{{ r.order_number }}</strong>
             <button type="button" class="receipt-history" aria-haspopup="dialog"
                     aria-label="История заказа № {{ r.order_number }}"
-                    data-url="{{ url_for('shift_order_receipt_history' if sheet else 'order_receipt_history', order_id=r.id, **sheet) }}">
+                    data-url="{{ url_for('shift_order_receipt_history' if sheet else 'order_receipt_history', order_id=r.id, cancelled=1 if only_cancelled else none, **sheet) }}">
                 <i class="bi bi-clock-history"></i> История
             </button>
         </div>
@@ -64,6 +78,9 @@
         <span class="sn-badge {{ color }}">{{ r.status or 'Нет статуса' }}</span>
         {% set replace = r.receipt_printed and r.receipt_printed_cents != r.amount_cents %}
         <div class="receipt-action">
+            {% if only_cancelled %}
+            <span class="sn-muted sn-small">{{ 'Был распечатан' if r.receipt_printed else 'Печать не нужна' }}</span>
+            {% else %}
             <button class="btn receipt-mark{{ ' needs-reprint' if replace }}" type="button" id="receipt-{{ r.id }}"
                     data-url="{{ url_for('shift_set_receipt_printed' if sheet else 'set_receipt_printed', order_id=r.id, **sheet) }}" data-cents="{{ r.amount_cents }}"
                     aria-label="{{ 'Перепечатать' if replace else 'Распечатано' }}, заказ № {{ r.order_number }}"
@@ -72,6 +89,7 @@
                 <span>{{ 'Перепечатать' if replace else 'Распечатано' }}</span>
             </button>
             {% if replace %}<strong class="receipt-warning">Заменить чек!</strong>{% endif %}
+            {% endif %}
         </div>
     </article>
     {% endfor %}
@@ -86,6 +104,6 @@
 {% else %}
 <div class="sn-panel sn-empty">
     <i class="bi bi-receipt"></i>
-    <h3>{% if not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif only_unprinted %}Все чеки распечатаны{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
+    <h3>{% if only_cancelled %}Отменённых заказов нет{% elif not counts.active and not counts.done and counts.cancelled %}Все заказы отменены{% elif not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif only_unprinted %}Все чеки распечатаны{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
 </div>
 {% endif %}

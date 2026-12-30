@@ -1,5 +1,6 @@
 """Заказы по чекам на временной базе, включая повторный импорт из отчёта."""
 import importlib.util
+import io
 from datetime import datetime
 import os
 from pathlib import Path
@@ -33,6 +34,8 @@ class OrderReceiptsTests(unittest.TestCase):
             session.update(user_id=1, role='owner')
         with self.module.get_db() as conn:
             conn.execute('DELETE FROM orders_report')
+            conn.execute('DELETE FROM cancelled_receipts')
+            conn.execute('DELETE FROM shift_sheet_buttons')
             conn.execute("UPDATE role_menu_permissions SET visible=0, branch_scope='own_only' "
                          "WHERE role='admin' AND item_code='order_receipts'")
         self.ingest('В пути')
@@ -230,6 +233,101 @@ class OrderReceiptsTests(unittest.TestCase):
         with self.module.get_db() as conn:
             self.assertFalse(conn.execute('SELECT 1 FROM order_receipt_history WHERE order_id=?', (deleted,)).fetchone())
 
+    def test_cancelled_receipt_history_filters_and_reactivation(self):
+        old_id = self.ids[0]
+        self.mark(0, True)
+        self.ingest('Отмена')
+        self.ingest(' ОТМЕНЁН ', '1100')
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM cancelled_receipts').fetchone()[0], 1)
+            cancelled_id = conn.execute('SELECT id FROM cancelled_receipts').fetchone()[0]
+            self.assertIsNone(conn.execute('SELECT 1 FROM orders_report WHERE id=?', (old_id,)).fetchone())
+        self.assertEqual(self.client.post(f'/reports/order-receipts/{old_id}/printed', json={'printed': True}).status_code, 404)
+        for status in ('active', 'transit', 'done', 'unprinted'):
+            html = self.report(status=status)
+            self.assertIn('Отменено <b>1</b>', html)
+            self.assertIn('Не распечатано <b>2</b>', html)
+            self.assertNotIn('>1012</strong>', html)
+        html = self.report(status='cancelled', return_status='transit', type='delivery', list=1)
+        self.assertEqual(html.count('<article '), 1)
+        self.assertIn('>1012</strong>', html)
+        self.assertIn('data-target="transit"', html)
+        self.assertIn('>Отменён</span>', html)
+        self.assertIn('Был распечатан', html)
+        self.assertNotIn('receipt-mark', html)
+        self.assertNotIn('Заменить чек!', html)
+        history = f'/reports/order-receipts/{cancelled_id}/history?cancelled=1'
+        self.assertIn(history, html)
+        events = self.client.get(history).get_data(as_text=True)
+        self.assertEqual(events.count('В пути → Отменён'), 1)
+        self.assertIn('Отметка «Распечатано» поставлена', events)
+        self.assertNotIn('Заменить чек!', events)
+        for extra in ({'type': 'pickup'}, {'branch_ids': self.b}, {'number': '13'}, {'date': '2026-12-31'}):
+            self.assertNotIn('<article ', self.report(status='cancelled', **extra))
+        self.assertIn('>1012</strong>', self.phone_search('9000000001', status='cancelled'))
+        self.assertNotIn('<article ', self.phone_search('9000000002', status='cancelled'))
+        self.ingest('Принят', '1100')
+        self.assertNotIn('<article ', self.report(status='cancelled'))
+        self.assertIn('Перепечатать', self.report(number='1012'))
+        events = self.history(0).get_data(as_text=True)
+        self.assertIn('Отменён → Принят', events)
+        self.assertEqual(events.count('В пути → Отменён'), 1)
+        self.assertEqual(self.client.get(history).status_code, 404)
+
+    def test_manual_cancelled_import_is_paginated_and_not_in_sales(self):
+        with self.module.get_db() as conn:
+            conn.execute("INSERT INTO branch_raw_map(branch_raw,branch_id) VALUES('Запад',?)", (self.b,))
+        csv = 'Номер заказа;Подразделение;Время приема;Тип заказа;К оплате;Статус;Дата и время доставки\n'
+        csv += ''.join(f'{num};Запад;29.12.2026 12:00;Доставка;100;Отмена;30.12.2026 15:00\n'
+                       for num in range(3000, 3151))
+        response = self.client.post('/orders-report/import', data={'orders_file': (io.BytesIO(csv.encode()), 'test.csv')})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('Отменено <b>151</b>', self.report(branch_ids=self.b))
+        page = self.report(status='cancelled', page=2)
+        self.assertEqual(page.count('<article '), 1)
+        self.assertIn('>3150</strong>', page)
+        with self.module.get_db() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM orders_report').fetchone()[0], 4)
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.a])
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE role_menu_permissions SET visible=1 WHERE role='admin' AND item_code='order_receipts'")
+        self.assertIn('Отменено <b>0</b>', self.report(status='cancelled', branch_ids=self.b))
+
+    def test_webhook_new_cancellations_only_and_incomplete_data(self):
+        with self.module.get_db() as conn:
+            conn.execute("INSERT INTO api_orders_tokens(token) VALUES('test-cancel')")
+            conn.execute("INSERT INTO branch_raw_map(branch_raw,branch_id) VALUES('Центр',?)", (self.a,))
+        url = '/api/orders-webhook/test-cancel'
+        data = """Номер заказа;Подразделение;Время приема;Тип заказа;К оплате;Статус;Дата и время доставки;Телефон
+T1012;;29.12.2026 12:00;;;Отмена;;
+9999;Центр;30.12.2026 09:00;С собой;500;Отменен;30.12.2026 13:30;79000000008
+9998;Центр;30.12.2026 09:00;С собой;500;Возврат;30.12.2026 13:30;
+9997;Центр;30.12.2026 09:00;С собой;500;Выполнен (завершён);30.12.2026 13:30;
+""".encode()
+        with patch.object(self.module, '_archive_cancelled_receipt', side_effect=ValueError('test')):
+            self.assertEqual(self.client.post(url, data=data).status_code, 400)
+        self.assertIn('>1012</strong>', self.report())
+        for removed in (1, 0):
+            result = self.client.post(url, data=data).get_json()
+            self.assertTrue(result['ok'])
+            self.assertEqual(result['removed'], removed)
+        html = self.report(status='cancelled', branch_ids=self.a)
+        self.assertEqual(html.count('<article '), 2)
+        self.assertIn('>9999</strong>', html)
+        self.assertIn('>1012</strong>', html)
+        self.assertIn('Печать не нужна', html)
+        self.assertIn('1 250,50 ₽', html)
+        self.assertIn('14:45', html)
+        self.assertIn('+7-900-000-0001', html)
+        self.assertNotIn('<article ', self.report(status='unprinted', branch_ids=self.a))
+        self.assertNotIn('>9999</strong>', self.report())
+        with self.module.get_db() as conn:
+            batch = conn.execute('SELECT import_batch_id FROM cancelled_receipts LIMIT 1').fetchone()[0]
+            conn.execute('DELETE FROM orders_import_batches WHERE id=?', (batch,))
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM cancelled_receipt_history').fetchone()[0], 0)
+        self.assertNotIn('<article ', self.report(status='cancelled'))
+
     def test_delivery_day_order_and_filters(self):
         html = self.report()
         self.assertIn('href="/reports/order-receipts"', html)
@@ -371,6 +469,19 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': True}).status_code, 200)
         self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 200)
         self.assertIn('Всё распечатано', self.client.get(first).get_data(as_text=True))
+        self.ingest('Отмена')
+        html = self.client.get(first + '?status=cancelled').get_data(as_text=True)
+        self.assertIn('>1012</strong>', html)
+        self.assertNotIn('<article ', self.client.get(second + '?status=cancelled').get_data(as_text=True))
+        with self.module.get_db() as conn:
+            archive_id = conn.execute('SELECT id FROM cancelled_receipts').fetchone()[0]
+        archived = f'/{archive_id}/history?cancelled=1'
+        self.assertIn(first + archived, html)
+        self.assertEqual(self.client.get(first + archived).status_code, 200)
+        self.assertEqual(self.client.get(second + archived).status_code, 404)
+        self.assertEqual(self.client.get('/reports/order-receipts' + archived).status_code, 302)
+        self.ingest('В пути')
+        order = self.ids[0]
         self.assertEqual(self.client.get(first.replace('12-30', '12-31')).status_code, 404)
         with self.client.session_transaction() as session:
             session['branch_ids'] = [self.a]

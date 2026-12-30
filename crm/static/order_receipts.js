@@ -50,7 +50,7 @@
     // При смене даты, категории или страницы телефон остаётся только в теле запроса.
     form.addEventListener('formdata', event => {
         if (!phone.value) event.formData.delete('phone');
-        if (event.formData.get('status') !== 'unprinted') event.formData.delete('return_status');
+        if (!['unprinted', 'cancelled'].includes(event.formData.get('status'))) event.formData.delete('return_status');
     });
     form.addEventListener('submit', event => {
         clearTimeout(searchTimer);
@@ -126,7 +126,7 @@
     });
 
     list.addEventListener('click', async event => {
-        const toggle = event.target.closest('#receipt-check-toggle');
+        const toggle = event.target.closest('.receipt-check button[data-target]');
         if (toggle) {
             document.getElementById('status-' + toggle.dataset.target).checked = true;
             form.requestSubmit();
@@ -149,7 +149,7 @@
                 body: JSON.stringify({printed, amount_cents: Number(button.dataset.cents)})
             });
             const result = await response.json();
-            if (response.status === 409) {
+            if (response.status === 409 || response.status === 404) {
                 showError(result.error);
                 refreshPending = true;
                 return;
