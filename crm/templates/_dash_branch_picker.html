@@ -30,7 +30,7 @@
     {% endif %}
     <label class="dropdown-item rounded d-flex align-items-center gap-2 py-1 px-2 mb-1" style="cursor:pointer;">
       <input type="checkbox" id="{{ bs_prefix }}-branch-all-cb" checked onchange="dashBpToggleAll('{{ bs_prefix }}', this)">
-      <span class="fw-semibold small">Все филиалы</span>
+      <span class="fw-semibold small">{{ bs_all_label|default('Все филиалы') }}</span>
     </label>
     <hr class="dropdown-divider my-1">
     {% for b in branches %}

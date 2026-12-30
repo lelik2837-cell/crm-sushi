@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+{% block title %}Выполнение заказов — Дашборд{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='order_progress.css') }}">
+<main class="order-progress">
+    <section class="op-clock">
+        <div class="op-controls">
+            <div class="op-date">
+                <button type="button" data-step="-1" aria-label="Предыдущий день">‹</button>
+                <input type="date" id="op-day" value="{{ day }}" aria-label="Дата доставки или выдачи">
+                <button type="button" data-step="1" aria-label="Следующий день">›</button>
+            </div>
+            <button type="button" class="dash-branch-btn" id="op-today">Сегодня</button>
+            {% with bs_prefix='op', bs_empty_label='Свои' if own_default else 'Все', bs_all_label='Свои филиалы' if own_default else 'Все филиалы' %}
+                {% include '_dash_branch_picker.html' %}
+            {% endwith %}
+            <button type="button" class="dash-branch-btn" id="op-refresh" aria-label="Обновить" title="Обновить">
+                <i class="bi bi-arrow-clockwise"></i>
+            </button>
+        </div>
+        <h1>Выполнение заказов</h1>
+        <div><time id="op-time">{{ current.strftime('%H:%M:%S') }}</time> <span>НСК</span></div>
+        <div class="op-sync" role="status"></div>
+    </section>
+    <div id="op-results">
+        {% include '_order_progress.html' %}
+    </div>
+</main>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='order_progress.js') }}"></script>
+{% endblock %}

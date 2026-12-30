@@ -1,5 +1,6 @@
 """Заказы по чекам на временной базе, включая повторный импорт из отчёта."""
 import importlib.util
+from datetime import datetime
 import os
 from pathlib import Path
 import sys
@@ -60,6 +61,70 @@ class OrderReceiptsTests(unittest.TestCase):
 
     def history(self, index):
         return self.client.get(f'/reports/order-receipts/{self.ids[index]}/history')
+
+    def progress_at(self, timestamp, **filters):
+        with patch.object(self.module, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(timestamp + '+07:00')
+            response = self.client.get('/order-progress', query_string={'date': '2026-12-30', **filters})
+        self.assertEqual(response.status_code, 200)
+        return response.get_data(as_text=True)
+
+    def test_dashboard_separate_menu_and_scope(self):
+        html = self.report()
+        self.assertEqual(html.count('href="/order-progress"'), 2)
+        self.assertNotIn('class="receipt-hours', html)
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.a])
+        self.assertEqual(self.client.get('/order-progress').status_code, 302)
+        self.assertEqual(self.client.get('/order-progress?partial=1').status_code, 302)
+        with self.module.get_db() as conn:
+            conn.execute("""UPDATE role_menu_permissions SET visible=1, branch_scope='own_only'
+                            WHERE role='admin' AND item_code='order_progress_dashboard'""")
+        html = self.progress_at('2026-12-30 14:30:00', branch_ids=[self.a, self.b])
+        self.assertIn('1 250,50 ₽', html)
+        self.assertNotIn('Второй филиал', html)
+        self.assertNotIn('Без привязки к филиалу', html)
+        self.assertNotIn('980 ₽', html)
+        self.assertIn('заказов нет', self.progress_at('2026-12-30 14:30:00', branch_ids=self.b, partial=1))
+        self.assertEqual(self.client.get('/reports/order-receipts').status_code, 302)
+
+    def test_dashboard_revenue_by_hour_and_branch(self):
+        with self.module.get_db() as conn:
+            conn.execute("""UPDATE orders_report SET delivery_at='2026-12-30 14:01:00',
+                            status='Выполнен', amount=300 WHERE id=?""", (self.ids[2],))
+            conn.execute("UPDATE orders_report SET amount=100 WHERE id=?", (self.ids[0],))
+        html = self.progress_at('2026-12-30 14:30:00')
+        self.assertIn('14:00–14:59 · Выполнено 1 из 2 · 300 из 400 ₽ · 75% по сумме', html)
+        self.assertIn('class="receipt-bar" style="height:62.5%"', html)
+        self.assertIn('style="height:75.0%"', html)
+        self.assertIn('В работе <b>740 ₽</b>', html)
+        self.assertIn('Выполнено <b>300 ₽</b>', html)
+        self.assertIn('aria-current="time"', html)
+        self.assertIn('Успеваем', html)
+        self.assertIn('Ближайший заказ к 14:45', html)
+        self.assertIn('Без привязки к филиалу', html)
+        self.assertIn('Второй филиал', html)
+        filtered = self.progress_at('2026-12-30 14:30:00', branch_ids=self.b, partial=1)
+        self.assertIn('300 из 300 ₽ · 100% по сумме', filtered)
+        self.assertIn('Все заказы выполнены', filtered)
+        self.assertNotIn('740 ₽', filtered)
+        self.assertNotIn('op-branches', filtered)
+
+    def test_dashboard_deadline_uses_planned_minute_across_dates(self):
+        self.mark(0, True)
+        self.assertIn('Успеваем', self.progress_at('2026-12-30 14:44:59', branch_ids=self.a))
+        late = self.progress_at('2026-12-30 14:45:00', branch_ids=self.a)
+        self.assertIn('Не успеваем', late)
+        self.assertIn('Просрочено 1 · с 14:45', late)
+        self.assertIn('Просрочено 2 · с 09:15', self.progress_at('2026-12-30 14:45:01'))
+        self.assertIn('Просрочено 3 · с 09:15', self.progress_at('2026-12-31 00:00:01'))
+        self.assertIn('Успеваем', self.progress_at('2026-12-29 23:59:59'))
+        self.ingest('Выполнен')
+        self.assertIn('Успеваем', self.progress_at('2026-12-30 14:45:01', branch_ids=self.a))
+        self.assertIn('заказов нет', self.progress_at('2026-12-30 14:45:01', date='2020-01-01'))
+        midnight = self.progress_at('2026-12-31 00:00:01', date='2026-12-31')
+        self.assertIn('00:00–00:59', midnight)
+        self.assertIn('Просрочено 1 · с 00:00', midnight)
 
     def test_history_records_changes_once_in_reverse_order(self):
         self.assertEqual(self.report().count('class="receipt-history"'), 3)
@@ -162,6 +227,7 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertIn('data-count="active">152</b>', html)
         self.assertIn('data-count="done">0</b>', html)
         self.assertIn('data-count="transit">0</b>', html)
+        self.assertIn('0 из 151 · 0 из 0 ₽ · 0% по количеству', self.progress_at('2026-12-30 14:30:00'))
 
     def test_mark_survives_sync_and_is_specific_to_order(self):
         self.assertEqual(self.mark(0, True).get_json(), {'printed': True})

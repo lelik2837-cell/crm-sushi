@@ -146,6 +146,7 @@ ROUTE_REASON_LABELS = {
 # (code, label, group ('dash'|'reports'|'settings'), branch_scoped)
 MENU_ITEMS = [
     ('dashboard',             'Дашборд',                 'dash',     True),
+    ('order_progress_dashboard', 'Выполнение заказов',      'dash',     True),
     ('fot_dashboard',         'ФОТ',                      'dash',     True),
     ('lfl_dashboard',         'LFL',                      'dash',     True),
     ('ratings_dashboard',     'Рейтинги',                 'dash',     True),
@@ -20017,6 +20018,96 @@ def preorders_report():
                            average_check=average_check, chart_branches=chart_branches,
                            metric=metric, peak_hour=peak_hour, branch_max=branch_max,
                            preorder_only=preorder_only, columns=columns, hours=hours, total=total)
+
+
+def _order_progress(rows, cutoff):
+    """Срок проверяем по минуте выдачи или доставки, выручку группируем по часу."""
+    hours = {}
+    overdue = total = finished = 0
+    earliest = None
+    for row in rows:
+        minute = row['minute']
+        hour = int(minute[11:13])
+        cell = hours.setdefault(hour, dict(total=0, done=0, amount=0, completed_amount=0))
+        n, amount = row['n'], row['cents']
+        total += n
+        cell['total'] += n
+        cell['amount'] += amount
+        if row['done']:
+            finished += n
+            cell['done'] += n
+            cell['completed_amount'] += amount
+        else:
+            if minute <= cutoff:
+                overdue += n
+            if earliest is None or minute < earliest:
+                earliest = minute
+
+    peak = max((cell['amount'] for cell in hours.values()), default=0)
+    for cell in hours.values():
+        cell['height'] = 100 * cell['amount'] / peak if peak else 0
+        # Если все заказы часа бесплатны, долю считаем по количеству и подписываем в подсказке.
+        ratio = cell['completed_amount'] / cell['amount'] if cell['amount'] else cell['done'] / cell['total']
+        cell['percent'] = 100 * ratio
+    amount = sum(c['amount'] for c in hours.values())
+    completed = sum(c['completed_amount'] for c in hours.values())
+    return dict(hours=hours, total=total, done=finished, overdue=overdue,
+                earliest=earliest[11:] if earliest else None,
+                completed=completed / 100, remaining=(amount - completed) / 100)
+
+
+@app.get('/order-progress')
+@login_required
+@menu_permission_required('order_progress_dashboard')
+def order_progress_dashboard():
+    current = datetime.now(ZoneInfo('Asia/Novosibirsk'))
+    today = current.date().isoformat()
+    try:
+        day = date.fromisoformat(request.args.get('date', today)).isoformat()
+    except ValueError:
+        day = today
+    item = 'order_progress_dashboard'
+    requested = request.args.getlist('branch_ids')
+    own = get_effective_branch_ids(item) or []
+    own_default = session['role'] != 'owner' and can_pick_other_branches(item)
+    show_all = session['role'] == 'owner' and not requested
+    partial = request.args.get('partial') == '1'
+    with get_db() as conn:
+        branches = _available_order_branches(conn, item)
+        selected = [b for b in branches if show_all or str(b['id']) in (requested or own)]
+        scope, ids = _order_branch_scope(selected, show_all)
+        by_branch = {b['id']: [] for b in selected}
+        conn.create_function('norm_status', 1, _norm_status)
+        # Один запрос только за выбранный день. Суммы в копейках, без округления долей до рублей.
+        rows = conn.execute(f"""
+            SELECT branch_id, substr(delivery_at, 1, 16) AS minute,
+                   norm_status(status) = 'выполнен' AS done, COUNT(*) AS n,
+                   SUM(CAST(ROUND(MAX(COALESCE(amount, 0), 0) * 100) AS INTEGER)) AS cents
+            FROM orders_report INDEXED BY idx_orders_report_delivery
+            WHERE delivery_at >= ? AND delivery_at < date(?, '+1 day') AND {scope}
+            GROUP BY branch_id, minute, done
+        """, [day, day, *ids]).fetchall()
+        for row in rows:
+            by_branch.setdefault(row['branch_id'], []).append(row)
+        groups = []
+        if not partial:
+            allowed = {b['id'] for b in branches}
+            if own_default and allowed:
+                groups.append(dict(name='Все филиалы', abbr='Все', branch_ids=sorted(allowed)))
+            for group in get_branch_groups(conn):
+                members = [bid for bid in group['branch_ids'] if bid in allowed]
+                if members:
+                    groups.append(dict(name=group['name'], abbr=group['abbr'], branch_ids=members))
+
+    cutoff = current.strftime('%Y-%m-%d %H:%M')
+    summary = _order_progress(rows, cutoff)
+    names = {b['id']: b['name'] for b in selected}
+    names[None] = 'Без привязки к филиалу'
+    cards = [(names[bid], _order_progress(items, cutoff)) for bid, items in by_branch.items() if items]
+    template = '_order_progress.html' if partial else 'order_progress.html'
+    return render_template(template, day=day, today=today, current=current, summary=summary,
+                           start=min(10, min(summary['hours'], default=10)), cards=cards,
+                           branches=branches, branch_groups=groups, own_default=own_default)
 
 
 @app.route('/reports/order-receipts')

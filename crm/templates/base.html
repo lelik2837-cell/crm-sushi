@@ -204,6 +204,13 @@
                     </a>
                 </li>
                 {% endif %}
+                {% if item_visible('order_progress_dashboard') %}
+                <li>
+                    <a class="dropdown-item {% if request.endpoint=='order_progress_dashboard' %}active{% endif %}" href="{{ url_for('order_progress_dashboard') }}">
+                        <i class="bi bi-bar-chart-steps me-2"></i>Выполнение заказов
+                    </a>
+                </li>
+                {% endif %}
                 {% if item_visible('fot_dashboard') %}
                 <li>
                     <a class="dropdown-item {% if request.endpoint=='fot_dashboard' %}active{% endif %}"
@@ -268,7 +275,7 @@
         <div class="collapse navbar-collapse" id="nav">
             <ul class="navbar-nav me-auto">
                 {% if group_has_visible_item('dash') %}
-                {% set dash_active = request.endpoint in ('dashboard', 'fot_dashboard', 'lfl_dashboard', 'ratings_dashboard', 'wait_dashboard', 'lateness_dashboard', 'promo_dashboard', 'order_source_dashboard') %}
+                {% set dash_active = request.endpoint in ('dashboard', 'order_progress_dashboard', 'fot_dashboard', 'lfl_dashboard', 'ratings_dashboard', 'wait_dashboard', 'lateness_dashboard', 'promo_dashboard', 'order_source_dashboard') %}
                 <li class="nav-item dropdown d-none d-lg-flex">
                     <a class="nav-link nav-link-dashboard dropdown-toggle {% if dash_active %}active{% endif %}"
                        href="#" data-bs-toggle="dropdown" aria-expanded="false">
@@ -279,6 +286,13 @@
                         <li>
                             <a class="dropdown-item {% if request.endpoint=='dashboard' %}active{% endif %}" href="{{ url_for('dashboard') }}">
                                 <i class="bi bi-grid me-2"></i>Дашборд
+                            </a>
+                        </li>
+                        {% endif %}
+                        {% if item_visible('order_progress_dashboard') %}
+                        <li>
+                            <a class="dropdown-item {% if request.endpoint=='order_progress_dashboard' %}active{% endif %}" href="{{ url_for('order_progress_dashboard') }}">
+                                <i class="bi bi-bar-chart-steps me-2"></i>Выполнение заказов
                             </a>
                         </li>
                         {% endif %}
