@@ -134,33 +134,38 @@
         }
         const history = event.target.closest('.receipt-history');
         if (history) return showHistory(history);
-        const button = event.target.closest('.receipt-mark');
+        const button = event.target.closest('.receipt-mark, .receipt-prepared input');
         if (!button || button.disabled) return;
         // Ответ старого запроса не должен затереть только что поставленную отметку.
         loading?.abort();
         saving++;
-        button.disabled = true;
-        const historyButton = button.closest('article').querySelector('.receipt-history');
-        historyButton.disabled = true;
+        const row = button.closest('article');
+        const controls = row.querySelectorAll('button:enabled, input:enabled');
+        controls.forEach(control => { control.disabled = true; });
+        const preparing = button.matches('input');
         const removing = button.classList.contains('receipt-remove');
         const printed = button.getAttribute('aria-pressed') !== 'true';
-        const payload = removing ? {removed: true} : {printed, amount_cents: Number(button.dataset.cents)};
+        const field = preparing ? 'prepared' : removing ? 'removed' : 'printed';
+        const payload = {[field]: preparing ? button.checked : printed};
+        if (field === 'printed') payload.amount_cents = Number(button.dataset.cents);
         try {
             const response = await fetch(button.dataset.url, {
                 method: 'POST', redirect: 'error', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify(payload)
             });
-            const result = await response.json();
+            const result = await response.json().catch(() => ({}));
             if (response.status === 409 || response.status === 404) {
-                showError(result.error);
+                if (preparing) button.checked = !payload.prepared;
+                showError(result.error || 'Заказ недоступен. Обновите список.');
                 refreshPending = true;
                 return;
             }
-            if (!response.ok || (removing ? result.removed !== true : result.printed !== printed)) throw new Error(result.error);
+            if (!response.ok || result[field] !== payload[field]) throw new Error(result.error);
             // Пересчитываем остаток по всем страницам и пополняем текущую страницу.
             refreshPending = true;
+            if (preparing) return;
             if (removing || (printed && document.getElementById('status-unprinted').checked)) {
-                button.closest('article').remove();
+                row.remove();
                 return;
             }
             button.setAttribute('aria-pressed', String(printed));
@@ -172,10 +177,10 @@
                 button.parentElement.querySelector('.receipt-warning').remove();
             }
         } catch (err) {
+            if (preparing) button.checked = !payload.prepared;
             showError('Не удалось сохранить отметку. Обновите список и попробуйте ещё раз.');
         } finally {
-            button.disabled = false;
-            historyButton.disabled = false;
+            controls.forEach(control => { control.disabled = false; });
             saving--;
             if (refreshPending) updateList();
         }

@@ -62,6 +62,9 @@ class OrderReceiptsTests(unittest.TestCase):
     def mark(self, index, printed, **extra):
         return self.client.post(f'/reports/order-receipts/{self.ids[index]}/printed', json={'printed': printed, **extra})
 
+    def prepare(self, index, prepared):
+        return self.client.post(f'/reports/order-receipts/{self.ids[index]}/prepared', json={'prepared': prepared})
+
     def phone_search(self, phone, **filters):
         response = self.client.post('/reports/order-receipts',
                                     query_string={'date': '2026-12-30', 'list': 1, **filters},
@@ -390,10 +393,60 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         pickup = self.report(type='pickup', list=1)
         self.assertIn('Самовывоз', pickup)
         self.assertNotIn('Доставка', pickup)
-        self.assertIn('Приготовлен', pickup)
-        self.assertNotIn('Приготовлен', self.report(type='delivery'))
+        self.assertIn('class="sn-badge ready">Приготовлен</span>', pickup)
+        self.assertNotIn('class="sn-badge ready"', self.report(type='delivery'))
         self.assertNotIn('>1012</strong>', self.report(number='13'))
         self.assertIn('Заказов по выбранным условиям нет', self.report(branch_ids='unknown'))
+
+    def test_manual_prepared_status_sync_undo_and_history(self):
+        self.ingest('Принят')
+        with self.client.session_transaction() as session:
+            session['full_name'] = 'Анна'
+        self.mark(0, True)
+        for value in (None, 1, 'true'):
+            self.assertEqual(self.prepare(0, value).status_code, 400)
+        for _ in range(2):
+            self.assertEqual(self.prepare(0, True).get_json(), {'prepared': True})
+        self.ingest('Принят', '1500')
+        html = self.report(number='1012', list=1)
+        self.assertIn('class="sn-badge ready">Приготовлен</span>', html)
+        self.assertRegex(html, rf'id="prepared-{self.ids[0]}"[^>]*checked\s*>')
+        self.assertIn('Перепечатать', html)
+        self.assertNotIn('<article ', self.report(status='transit'))
+        events = self.history(0).get_data(as_text=True)
+        self.assertEqual(events.count('Принят → Приготовлен'), 1)
+        self.assertIn('Статус заказа · Анна', events)
+        self.assertNotIn('→ Приготовлен', self.history(1).get_data(as_text=True))
+        self.ingest('В работе')
+        self.assertEqual(self.prepare(0, False).get_json(), {'prepared': False})
+        self.assertIn('Приготовлен → В работе', self.history(0).get_data(as_text=True))
+        self.assertIn('class="sn-badge blue">В работе</span>', self.report(number='1012'))
+        self.prepare(0, True)
+        self.ingest('В пути')
+        self.assertIn('Приготовлен → В пути', self.history(0).get_data(as_text=True))
+        self.assertIn('>1012</strong>', self.report(status='transit'))
+
+    def test_prepared_cannot_override_imported_progress_or_cancelled_orders(self):
+        self.ingest('')
+        self.assertEqual(self.prepare(0, True).status_code, 200)
+        self.assertEqual(self.prepare(0, False).status_code, 200)
+        self.assertIn('Нет статуса', self.report(number='1012'))
+        self.prepare(0, True)
+        self.ingest('Приготовлен')
+        self.assertEqual(self.prepare(0, False).status_code, 409)
+        for status, tab in [('В  ПУТИ', 'transit'), ('Выполнен', 'done')]:
+            self.ingest(status)
+            self.assertEqual(self.prepare(0, True).status_code, 409)
+            self.assertEqual(self.prepare(0, False).status_code, 409)
+            html = self.report(status=tab)
+            self.assertRegex(html, rf'id="prepared-{self.ids[0]}"[^>]*checked disabled')
+            self.assertIn('>1012</strong>', html)
+        self.mark(0, True)
+        order_id = self.ids[0]
+        self.ingest('Отмена')
+        self.assertNotIn('/prepared"', self.report(status='cancelled'))
+        self.assertEqual(self.client.post(f'/reports/order-receipts/{order_id}/prepared',
+                                          json={'prepared': True}).status_code, 404)
 
     def test_status_categories_overlap_only_for_orders_in_transit(self):
         with self.module.get_db() as conn:
@@ -483,6 +536,7 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         self.assertNotIn('>1012</strong>', self.report(status='done'))
 
     def test_shift_button_grants_only_its_delivery_day_and_shift_branch(self):
+        self.ingest('Принят')
         with self.module.get_db() as conn:
             shifts = [conn.execute("INSERT INTO shifts(branch_id,date) VALUES(?,'2026-12-22')",
                                    (branch,)).lastrowid for branch in (self.a, self.b)]
@@ -505,14 +559,19 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         self.assertIn('>1012</strong>', html)
         self.assertIn(f'{first}/{self.ids[0]}/history', html)
         self.assertIn(f'{first}/{self.ids[0]}/printed', html)
+        self.assertIn(f'{first}/{self.ids[0]}/prepared', html)
+        self.assertEqual(self.prepare(0, True).status_code, 302)
         other = self.client.get(second + '?list=1&status=unprinted').get_data(as_text=True)
         self.assertIn('>1013</strong>', other)
         self.assertEqual(other.count('<article '), 1)
         self.assertNotIn('<article ', self.client.post(first + '?list=1', data={'phone': '9000000002'}).get_data(as_text=True))
         for order in self.ids[1:]:
+            self.assertEqual(self.client.post(f'{first}/{order}/prepared', json={'prepared': True}).status_code, 404)
             self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 404)
             self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': True}).status_code, 404)
         order = self.ids[0]
+        self.assertEqual(self.client.post(f'{first}/{order}/prepared', json={'prepared': True}).status_code, 200)
+        self.assertIn('class="sn-badge ready">Приготовлен</span>', self.client.get(first).get_data(as_text=True))
         self.assertEqual(self.client.post(f'{first}/{order}/printed', json={'printed': True}).status_code, 200)
         self.assertEqual(self.client.get(f'{first}/{order}/history').status_code, 200)
         self.assertIn('Всё распечатано', self.client.get(first).get_data(as_text=True))
@@ -567,6 +626,7 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         self.assertIn('Всё распечатано', self.report(status='unprinted', branch_ids=[self.a, self.b]))
         self.assertEqual(self.history(0).status_code, 200)
         self.assertEqual(self.history(2).status_code, 404)
+        self.assertEqual(self.prepare(2, True).status_code, 404)
         self.assertEqual(self.history(3).status_code, 404)
         self.assertEqual(self.mark(2, True).status_code, 404)
         self.assertEqual(self.mark(3, True).status_code, 404)

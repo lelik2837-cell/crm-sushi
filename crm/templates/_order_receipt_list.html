@@ -47,11 +47,11 @@
 <div class="sn-panel flush">
     <div class="receipt-grid receipt-heading" aria-hidden="true">
         <span>Заказ</span><span>Телефон / Филиал</span><span>Тип заказа</span>
-        <span>Сумма</span><span>Время</span><span>Статус</span><span>Чек</span>
+        <span>Сумма</span><span>Время</span><span class="receipt-prepared-heading">Приготовлен</span><span>Статус</span><span>Чек</span>
     </div>
-    {% set colors = {'приготовлен': 'ready', 'в пути': 'transit', 'выполнен': 'green', 'отложен': 'orange', 'отменён': 'cancelled'} %}
+    {% set colors = {'приготовлен': 'ready', 'в пути': 'transit', 'выполнен': 'green', 'отложен': 'orange', 'отменен': 'cancelled'} %}
     {% for r in rows %}
-    {% set status = (r.status or '')|trim|lower %}
+    {% set status = r.status_key %}
     {% set color = colors.get(status, 'blue' if status else '') %}
     <article class="receipt-grid receipt-row" aria-label="Заказ № {{ r.order_number }}">
         <div class="receipt-number">
@@ -75,6 +75,17 @@
         <time datetime="{{ r.delivery_at[11:16] }}" title="{{ 'Время выдачи' if r.pickup else 'Время доставки' }}">
             <i class="bi bi-clock"></i> {{ r.delivery_at[11:16] }}
         </time>
+        {% if only_cancelled %}
+        <span class="receipt-prepared sn-muted" aria-hidden="true">—</span>
+        {% else %}
+        {% set prepared = status in prepared_statuses %}
+        <label class="receipt-prepared">
+            <input type="checkbox" id="prepared-{{ r.id }}" aria-label="Приготовлен, заказ № {{ r.order_number }}"
+                   data-url="{{ url_for('shift_set_receipt_prepared' if sheet else 'set_receipt_prepared', order_id=r.id, **sheet) }}"
+                   {% if prepared %}checked{% if not r.manual_prepared %} disabled{% endif %}{% endif %}>
+            <span>Приготовлен</span>
+        </label>
+        {% endif %}
         <span class="sn-badge {{ color }}">{{ r.status or 'Нет статуса' }}</span>
         {% set replace = r.receipt_printed and r.receipt_printed_cents != r.amount_cents %}
         <div class="receipt-action">

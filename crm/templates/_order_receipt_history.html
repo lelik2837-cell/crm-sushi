@@ -16,7 +16,7 @@
         <div>
             {% if event.kind == 'status' %}
             <strong>{% if event.previous_status %}{{ event.previous_status }} → {% endif %}{{ event.status or 'Нет статуса' }}</strong>
-            <small>Статус заказа</small>
+            <small>Статус заказа{% if event.user_name %} · {{ event.user_name }}{% endif %}</small>
             {% else %}
             {% if event.kind == 'unprinted' and event.status == 'Отменён' %}
             <strong>Чек убран после отмены</strong>
@@ -32,7 +32,7 @@
     </li>
     {% endfor %}
 </ol>
-<p class="sn-muted sn-small mb-0">Время статуса указано по моменту получения данных в CRM. Часовой пояс Новосибирска (UTC+7).</p>
+<p class="sn-muted sn-small mb-0">Время ручной отметки или получения статуса в CRM. Часовой пояс Новосибирска (UTC+7).</p>
 {% else %}
 <p class="sn-muted mb-0">Пока нет записей. Здесь появятся изменения статуса и отметки о печати.</p>
 {% endif %}

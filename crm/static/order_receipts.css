@@ -27,7 +27,7 @@
 .receipts .receipt-check .btn:hover { background: #f4f5f8; }
 .receipt-grid {
     display: grid;
-    grid-template-columns: minmax(95px, 1fr) minmax(142px, 1.6fr) 1.1fr 1fr 1fr 1.2fr 146px;
+    grid-template-columns: minmax(90px, 1fr) minmax(142px, 1.6fr) 1.1fr 1fr .85fr 100px minmax(110px, 1.2fr) 146px;
     gap: 14px;
     align-items: center;
     padding: 16px 22px;
@@ -53,6 +53,20 @@
 .receipt-type i, .receipt-row time i { color: var(--sn-muted); margin-right: 4px; }
 .receipt-row time, .receipt-amount { font-size: 15px; font-weight: 650; }
 .receipt-row time i { font-size: 13px; }
+.receipt-prepared-heading { text-align: center; }
+.receipt-prepared {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 40px;
+    color: #66348b;
+    font-size: 12px;
+    font-weight: 600;
+}
+.receipt-prepared input { width: 21px; height: 21px; margin: 0; accent-color: #8539b6; }
+.receipt-prepared:has(input:enabled), .receipt-prepared input:enabled { cursor: pointer; }
+.receipt-prepared span { display: none; }
 .receipt-row .sn-badge { justify-self: start; white-space: normal; font-size: 12px; padding: 5px 9px; }
 .receipt-row .sn-badge.ready { background: #f3e8ff; color: #7925ad; }
 .receipt-row .sn-badge.transit { background: #e0f2fe; color: #075d9c; }
@@ -65,17 +79,17 @@
 .receipts .receipt-mark:is(.needs-reprint, .receipt-remove) { background: #fff0f1; color: #b71d32; border-color: #f6a7b2; padding-inline: 6px; }
 .receipts .receipt-mark:is(.needs-reprint, .receipt-remove):hover { border-color: #b71d32; }
 .receipt-warning { color: #ce112d; font-size: 13px; font-weight: 750; }
-@media (max-width: 1050px) {
-    .receipt-grid { grid-template-columns: 1fr 1.6fr 1.3fr 1fr 1fr 1.1fr 137px; gap: 9px; padding-inline: 14px; }
+@media (max-width: 1120px) {
+    .receipt-grid { grid-template-columns: 1fr 1.6fr 1.1fr 1fr .75fr 93px minmax(108px, 1.15fr) 137px; gap: 9px; padding-inline: 14px; }
     .receipt-contact { font-size: 13px; }
     .receipt-type i, .receipt-row time i { display: none; }
 }
-@media (max-width: 900px) {
+@media (max-width: 990px) {
     .receipt-heading { display: none; }
     .receipt-row {
-        grid-template-columns: minmax(80px, 1fr) 1.6fr 1.2fr 146px;
-        grid-template-areas: "number contact amount mark" "number type time status";
-        gap: 6px 14px;
+        grid-template-columns: minmax(75px, 1fr) 1.6fr minmax(82px, 1fr) 90px 136px;
+        grid-template-areas: "number contact amount prepared mark" "number type time prepared status";
+        gap: 6px 9px;
     }
     .receipt-row:first-of-type { border-top: 0; }
     .receipt-number { grid-area: number; }
@@ -84,8 +98,14 @@
     .receipt-amount { grid-area: amount; }
     .receipt-row time { grid-area: time; }
     .receipt-row time i { display: inline; }
+    .receipt-prepared { grid-area: prepared; flex-direction: column; }
+    .receipt-prepared span { display: inline; }
     .receipt-row .sn-badge { grid-area: status; justify-self: center; }
     .receipt-action { grid-area: mark; }
+}
+@media (min-width: 601px) and (max-width: 700px) {
+    .receipt-row { column-gap: 6px; padding-inline: 10px; }
+    .receipt-amount { font-size: 13px; }
 }
 @media (max-width: 600px) {
     .receipts .sn-header { flex-direction: row; gap: 6px; }
@@ -101,10 +121,12 @@
     .receipt-tools b { margin-left: 1px; }
     .receipt-row {
         grid-template-columns: minmax(0, 1fr) auto;
-        grid-template-areas: "number mark" "contact status" "type time" "amount time";
+        grid-template-areas: "number mark" "contact time" "type amount" "prepared status";
         gap: 7px 10px;
     }
     .receipt-contact { padding: 0; }
+    .receipt-prepared { flex-direction: row; justify-content: start; }
+    .receipt-amount { justify-self: end; }
     .receipt-row .sn-badge { justify-self: end; max-width: 130px; }
     .receipt-type i { display: inline; }
     .receipt-row time { justify-self: end; font-size: 18px; }

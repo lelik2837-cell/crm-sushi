@@ -2517,6 +2517,10 @@ def init_db():
         conn.execute('BEGIN IMMEDIATE')
         if 'receipt_removed' not in {r[1] for r in conn.execute('PRAGMA table_info(cancelled_receipts)')}:
             conn.execute('ALTER TABLE cancelled_receipts ADD COLUMN receipt_removed INTEGER NOT NULL DEFAULT 0')
+        if 'receipt_prepared_from' not in {r[1] for r in conn.execute('PRAGMA table_info(orders_report)')}:
+            # NULL — статус из выгрузки. При ручной отметке храним исходный статус
+            # для снятия галочки, в том числе пустую строку для заказа без статуса.
+            conn.execute('ALTER TABLE orders_report ADD COLUMN receipt_prepared_from TEXT')
         if 'receipt_printed_cents' not in {r[1] for r in conn.execute('PRAGMA table_info(orders_report)')}:
             # Для старых отметок известна только сумма на момент установки обновления.
             conn.execute("ALTER TABLE orders_report ADD COLUMN receipt_printed_cents INTEGER")
@@ -17797,6 +17801,7 @@ def _orders_csv_col(header, *names):
 # Сайт (оператор) и т.п.) показываются как есть — фильтр «включающий по умолчанию».
 _ORDER_CANCEL_STATUSES = {'отмена', 'отменен', 'отменено', 'отменен клиентом', 'заказ отменен'}
 _ORDERS_EXCLUDED_STATUSES = _ORDER_CANCEL_STATUSES | {'возврат', 'выполнен (завершен)'}
+_RECEIPT_PREPARED_STATUSES = {'приготовлен', 'в пути', 'выполнен'}
 
 
 def _norm_status(s):
@@ -18068,6 +18073,9 @@ def _ingest_orders_rows(conn, frows, branch_map, existing_keys, filename, create
         existing_keys.add(key)
         h = _orders_row_hash(r)
         branch_id = branch_map.get(r['branch_raw'])
+        # Пока выгрузка отстаёт от кухни, сохраняем ручную готовность.
+        # Подтверждённая готовность, отправка и выполнение передают статус обратно импорту.
+        before_prepared = _norm_status(r['status']) not in _RECEIPT_PREPARED_STATUSES
         conn.execute('''
             INSERT INTO orders_report
                 (order_number, branch_raw, branch_id, received_at, delivery_at, promised_minutes,
@@ -18082,14 +18090,19 @@ def _ingest_orders_rows(conn, frows, branch_map, existing_keys, filename, create
                 order_type_raw=excluded.order_type_raw, order_type=excluded.order_type,
                 ready_minutes=excluded.ready_minutes, delivery_minutes=excluded.delivery_minutes,
                 promo_code=excluded.promo_code, amount=excluded.amount,
-                new_client=excluded.new_client, status=excluded.status, phone=excluded.phone,
+                new_client=excluded.new_client, phone=excluded.phone,
+                status=CASE WHEN receipt_prepared_from IS NOT NULL AND ? THEN 'Приготовлен'
+                            ELSE excluded.status END,
+                receipt_prepared_from=CASE WHEN receipt_prepared_from IS NOT NULL AND ?
+                                           THEN COALESCE(excluded.status, receipt_prepared_from) END,
                 source_raw=excluded.source_raw, source=excluded.source,
                 import_batch_id=excluded.import_batch_id
         ''', (
             r['order_number'], r['branch_raw'], branch_id,
             r['received_at'], r['delivery_at'], r['promised_minutes'], r['order_type_raw'], r['order_type'],
             r['ready_minutes'], r['delivery_minutes'], r['promo_code'], r['amount'],
-            r['new_client'], r['status'], r['phone'], r['source_raw'], r['source'], batch_id, h
+            r['new_client'], r['status'], r['phone'], r['source_raw'], r['source'], batch_id, h,
+            before_prepared, before_prepared
         ))
         if is_new:
             _restore_cancelled_receipt(conn, key, h, r['status'])
@@ -20360,12 +20373,15 @@ def _render_order_receipts(sheet):
         rows = conn.execute(f"""
             SELECT id, order_number, phone, branch_raw, branch_id, amount,
                    {_RECEIPT_CENTS_SQL} AS amount_cents, receipt_printed_cents,
+                   norm_status(status) AS status_key,
+                   {'0' if state == 'cancelled' else 'receipt_prepared_from IS NOT NULL'} AS manual_prepared,
                    delivery_at, status, receipt_printed, {pickup} AS pickup, {delivery} AS delivery
             {source} ORDER BY delivery_at, id LIMIT ? OFFSET ?
         """, [*params, page_size, (page - 1) * page_size]).fetchall()
 
     template = '_order_receipt_list.html' if request.args.get('list') == '1' else 'order_receipts.html'
     return render_template(template, **filters, sheet=sheet, rows=rows, counts=counts, state=state, previous=previous,
+                           prepared_statuses=_RECEIPT_PREPARED_STATUSES,
                            number=number, phone=phone,
                            branch_names={b['id']: b['name'] for b in selected}, page=page, pages=pages)
 
@@ -20413,6 +20429,50 @@ def _render_receipt_history(order_id, sheet):
             FROM {history} WHERE order_id=? ORDER BY id DESC
         """, (order_id,)).fetchall()
     return render_template('_order_receipt_history.html', order=order, events=events, cancelled=cancelled)
+
+
+@app.post(_SHIFT_RECEIPTS_PATH + '/<int:order_id>/prepared')
+@login_required
+def shift_set_receipt_prepared(order_id, **sheet):
+    return _save_receipt_prepared(order_id, sheet)
+
+
+@app.post('/reports/order-receipts/<int:order_id>/prepared')
+@login_required
+@menu_permission_required('order_receipts')
+def set_receipt_prepared(order_id):
+    return _save_receipt_prepared(order_id, {})
+
+
+def _save_receipt_prepared(order_id, sheet):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('prepared'), bool):
+        return jsonify(error='Неверная отметка готовности.'), 400
+    prepared = data['prepared']
+    with get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        scope, ids = _receipt_access_scope(conn, sheet)
+        order = conn.execute(f"""
+            SELECT status, receipt_prepared_from FROM orders_report WHERE id=? AND {scope}
+        """, [order_id, *ids]).fetchone()
+        if not order:
+            return jsonify(error='Заказ недоступен. Обновите список.'), 404
+        current = _norm_status(order['status'])
+        previous = order['receipt_prepared_from']
+        if current in ('в пути', 'выполнен') or current in _ORDERS_EXCLUDED_STATUSES:
+            return jsonify(error='Статус заказа уже изменился. Проверьте список.'), 409
+        if not prepared and current == 'приготовлен' and previous is None:
+            return jsonify(error='Готовность уже подтверждена в отчёте по заказам.'), 409
+        if prepared != (current == 'приготовлен'):
+            status = 'Приготовлен' if prepared else previous or None
+            conn.execute('UPDATE orders_report SET status=?, receipt_prepared_from=? WHERE id=?',
+                         (status, (order['status'] or '') if prepared else None, order_id))
+            # Триггер смены статуса уже записал переход в этой же транзакции.
+            conn.execute("""
+                UPDATE order_receipt_history SET user_id=?, user_name=?
+                WHERE id=(SELECT MAX(id) FROM order_receipt_history WHERE order_id=? AND kind='status')
+            """, (session['user_id'], session.get('full_name'), order_id))
+    return jsonify(prepared=prepared)
 
 
 @app.post(_SHIFT_RECEIPTS_PATH + '/cancelled/<int:order_id>/removed')
