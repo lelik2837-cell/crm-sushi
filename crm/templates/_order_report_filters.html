@@ -34,8 +34,12 @@
         Только предзаказы
     </label>
     {% else %}
-    <label>Номер заказа
-        <input class="form-control" type="search" name="number" value="{{ number }}" placeholder="Поиск">
+    <label class="receipt-search">Номер заказа
+        <input class="form-control" type="search" name="number" value="{{ number }}" placeholder="Поиск" autocomplete="off">
+    </label>
+    <label class="receipt-search">Телефон
+        <input class="form-control ym-disable-keys" type="search" inputmode="tel" name="phone" value="{{ phone }}"
+               placeholder="900-000-00-00" autocomplete="off">
     </label>
     {% endif %}
     <button class="btn btn-primary" type="submit">Показать</button>

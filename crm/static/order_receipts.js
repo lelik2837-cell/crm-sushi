@@ -4,12 +4,62 @@
     const error = document.getElementById('receipt-error');
     const dialog = document.getElementById('receipt-dialog');
     const events = document.getElementById('receipt-events');
+    const form = document.getElementById('po-filters');
+    const number = form.elements.number;
+    const phone = form.elements.phone;
     const url = new URL(location.href);
-    url.searchParams.set('list', '1');
+    url.searchParams.delete('phone');
     url.searchParams.set('date', list.dataset.day);
     let saving = 0;
     let loading;
     let errorTimer;
+    let searchTimer;
+    let searchPending = false;
+
+    function maskPhone() {
+        const digits = value => value.replace(/\D/g, '').replace(/^[78]/, '').slice(0, 10);
+        const format = value => [value.slice(0, 3), value.slice(3, 6), value.slice(6, 8), value.slice(8)]
+            .filter(Boolean).join('-');
+        const before = phone.value.slice(0, phone.selectionStart);
+        const masked = format(digits(phone.value));
+        if (phone.value !== masked) {
+            phone.value = masked;
+            const position = format(digits(before)).length;
+            phone.setSelectionRange(position, position);
+        }
+    }
+
+    function search() {
+        clearTimeout(searchTimer);
+        loading?.abort();
+        url.searchParams.delete('page');
+        if (number.value.trim()) url.searchParams.set('number', number.value.trim());
+        else url.searchParams.delete('number');
+        history.replaceState(history.state, '', url);
+        searchPending = true;
+        searchTimer = setTimeout(updateList, number.value || phone.value ? 150 : 0);
+    }
+
+    maskPhone();
+    phone.addEventListener('input', () => {
+        maskPhone();
+        search();
+    });
+    number.addEventListener('input', search);
+
+    // При смене даты, категории или страницы телефон остаётся только в теле запроса.
+    form.addEventListener('formdata', event => {
+        if (!phone.value) event.formData.delete('phone');
+    });
+    form.addEventListener('submit', event => {
+        clearTimeout(searchTimer);
+        if (!phone.value) return;
+        const params = new URLSearchParams(new FormData(form));
+        params.delete('phone');
+        if (event.submitter?.name === 'page') params.set('page', event.submitter.value);
+        form.action = location.pathname + '?' + params;
+        form.method = 'post';
+    });
 
     function showError(message) {
         error.textContent = message;
@@ -19,22 +69,32 @@
     }
 
     async function updateList() {
-        if (saving || loading || document.hidden || dialog.open) return;
-        loading = new AbortController();
+        if (saving || document.hidden || dialog.open || (loading && !loading.signal.aborted)) return;
+        clearTimeout(searchTimer);
+        const request = new AbortController();
+        loading = request;
+        const target = new URL(url);
+        target.searchParams.set('list', '1');
         refresh.disabled = true;
         try {
-            const response = await fetch(url, {signal: loading.signal, cache: 'no-store', redirect: 'error'});
+            const response = await fetch(target, {
+                signal: request.signal, cache: 'no-store', redirect: 'error',
+                ...(phone.value && {method: 'POST', body: new URLSearchParams({phone: phone.value})})
+            });
             if (!response.ok) throw new Error();
             const html = await response.text();
-            if (loading.signal.aborted) return;
+            if (request.signal.aborted) return;
+            searchPending = false;
             const focused = list.contains(document.activeElement) && document.activeElement.id;
             list.innerHTML = html;
             if (focused) document.getElementById(focused)?.focus({preventScroll: true});
         } catch (err) {
             if (err.name !== 'AbortError') showError('Не удалось обновить список. Обновите страницу.');
         } finally {
-            loading = null;
-            refresh.disabled = false;
+            if (loading === request) {
+                loading = null;
+                refresh.disabled = false;
+            }
         }
     }
 
@@ -90,9 +150,12 @@
             button.disabled = false;
             historyButton.disabled = false;
             saving--;
+            if (searchPending) updateList();
         }
     });
 
     refresh.addEventListener('click', updateList);
+    dialog.addEventListener('close', () => { if (searchPending) updateList(); });
+    document.addEventListener('visibilitychange', () => { if (searchPending) updateList(); });
     setInterval(updateList, 60000);
 })();

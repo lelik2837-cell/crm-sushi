@@ -59,6 +59,30 @@ class OrderReceiptsTests(unittest.TestCase):
     def mark(self, index, printed):
         return self.client.post(f'/reports/order-receipts/{self.ids[index]}/printed', json={'printed': printed})
 
+    def phone_search(self, phone, **filters):
+        response = self.client.post('/reports/order-receipts',
+                                    query_string={'date': '2026-12-30', 'list': 1, **filters},
+                                    data={'phone': phone})
+        self.assertEqual(response.status_code, 200)
+        return response.get_data(as_text=True)
+
+    def test_phone_search_with_partial_and_formatted_numbers(self):
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE orders_report SET phone='8 (913) 123-45-67' WHERE id=?", (self.ids[2],))
+            conn.execute("UPDATE orders_report SET phone='900-000-00-01' WHERE id=?", (self.ids[0],))
+        self.assertIn('placeholder="900-000-00-00"', self.report())
+        for value in ('913', '913-123', '+7 (913) 123-45-67', '89131234567'):
+            html = self.phone_search(value)
+            self.assertEqual(html.count('<article '), 1)
+            self.assertIn('>1013</strong>', html)
+            self.assertIn('data-count="active">1</b>', html)
+            self.assertIn('data-count="transit">0</b>', html)
+        self.assertIn('>1012</strong>', self.phone_search('900-000-00-01', number='12'))
+        self.assertNotIn('<article ', self.phone_search('900', number='13'))
+        self.assertNotIn('<article ', self.phone_search('913', status='transit'))
+        self.assertEqual(self.phone_search('').count('<article '), 3)
+        self.assertEqual(self.phone_search('', number='13').count('<article '), 1)
+
     def history(self, index):
         return self.client.get(f'/reports/order-receipts/{self.ids[index]}/history')
 
@@ -258,6 +282,7 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertNotIn('Второй филиал', html)
         self.assertNotIn('>1013</strong>', html)
         self.assertNotIn('>1014</strong>', html)
+        self.assertNotIn('<article ', self.phone_search('9000000002', branch_ids=self.b))
         self.assertEqual(self.mark(0, 'false').status_code, 400)
         self.assertEqual(self.mark(0, True).status_code, 200)
         self.assertEqual(self.history(0).status_code, 200)

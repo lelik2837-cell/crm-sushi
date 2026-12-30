@@ -20110,7 +20110,13 @@ def order_progress_dashboard():
                            branches=branches, branch_groups=groups, own_default=own_default)
 
 
-@app.route('/reports/order-receipts')
+def _receipt_phone_digits(raw):
+    """Номер без кода страны, в том числе неполный префикс из поиска."""
+    digits = re.sub(r'\D', '', str(raw or ''))
+    return digits[1:] if digits.startswith(('7', '8')) else digits
+
+
+@app.route('/reports/order-receipts', methods=['GET', 'POST'])
 @login_required
 @menu_permission_required('order_receipts')
 def order_receipts():
@@ -20118,6 +20124,7 @@ def order_receipts():
     if state not in ('transit', 'done'):
         state = 'active'
     number = request.args.get('number', '').strip()
+    phone = _receipt_phone_digits(request.form.get('phone'))
     with get_db() as conn:
         filters, selected, include_unassigned = _order_report_filters(conn, 'order_receipts')
         scope, ids = _order_branch_scope(selected, include_unassigned)
@@ -20132,6 +20139,10 @@ def order_receipts():
         if number:
             where.append('instr(order_number, ?) > 0')
             params.append(number)
+        if phone:
+            conn.create_function('receipt_phone', 1, _receipt_phone_digits)
+            where.append('receipt_phone(phone) LIKE ?')
+            params.append(phone + '%')
         source = "FROM orders_report INDEXED BY idx_orders_report_delivery WHERE " + ' AND '.join(where)
         # SQLite lower() не приводит кириллицу к нижнему регистру. Используем
         # нормализацию дашборда, включая заказы без статуса в «В работе».
@@ -20155,7 +20166,7 @@ def order_receipts():
         """, [*params, page_size, (page - 1) * page_size]).fetchall()
 
     template = '_order_receipt_list.html' if request.args.get('list') == '1' else 'order_receipts.html'
-    return render_template(template, **filters, rows=rows, counts=counts, state=state, number=number,
+    return render_template(template, **filters, rows=rows, counts=counts, state=state, number=number, phone=phone,
                            branch_names={b['id']: b['name'] for b in selected}, page=page, pages=pages)
 
 

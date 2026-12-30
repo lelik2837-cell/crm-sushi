@@ -1,4 +1,5 @@
-.receipts .po-filters > label:last-of-type { flex: 1; max-width: 330px; }
+.receipts .po-filters .receipt-search { flex: 1 1 150px; min-width: 0; }
+.receipt-search input { min-width: 0; }
 .receipts .po-filters .form-select { padding-right: 36px; }
 .receipt-tools { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
 .receipt-tools b { margin-left: 4px; }
@@ -43,12 +44,6 @@
     .receipt-contact { font-size: 13px; }
     .receipt-type i, .receipt-row time i { display: none; }
 }
-@media (min-width: 851px) and (max-width: 1130px) {
-    .receipts .po-filters > label:last-of-type { grid-column: span 2; max-width: none; }
-}
-@media (max-width: 850px) {
-    .receipts .po-filters .btn-primary { grid-column: 1 / -1; }
-}
 @media (max-width: 900px) {
     .receipt-heading { display: none; }
     .receipt-row {
@@ -70,6 +65,9 @@
     .receipts .sn-header { flex-direction: row; gap: 6px; }
     .receipts .sn-header h1 { font-size: 23px; }
     .receipts #receipt-refresh { padding: 8px; }
+    .receipts .po-filters > label:first-of-type { grid-column: 1 / -1; }
+    .receipts .po-filters .btn-primary { grid-column: 1 / -1; }
+    .receipts .receipt-search input { font-size: 12px; padding-inline: 7px; }
     .receipt-tools { flex-direction: column; align-items: end; }
     .receipt-tools .po-switch { width: 100%; }
     .receipt-tools .btn { flex: 1 auto; padding: 8px 2px; font-size: 11px; }
@@ -89,7 +87,6 @@
 @media (max-width: 360px) {
     .receipts #receipt-refresh span { display: none; }
     .receipts .receipt-contact { font-size: 12px; }
-    .receipts .po-filters > label:last-of-type { max-width: none; }
     .receipt-tools .btn { font-size: 10px; }
 }
 
