@@ -2515,6 +2515,8 @@ def init_db():
         """)
         # При одновременном старте воркеров проверяем схему под блокировкой записи.
         conn.execute('BEGIN IMMEDIATE')
+        if 'receipt_removed' not in {r[1] for r in conn.execute('PRAGMA table_info(cancelled_receipts)')}:
+            conn.execute('ALTER TABLE cancelled_receipts ADD COLUMN receipt_removed INTEGER NOT NULL DEFAULT 0')
         if 'receipt_printed_cents' not in {r[1] for r in conn.execute('PRAGMA table_info(orders_report)')}:
             # Для старых отметок известна только сумма на момент установки обновления.
             conn.execute("ALTER TABLE orders_report ADD COLUMN receipt_printed_cents INTEGER")
@@ -17977,7 +17979,7 @@ def _archive_cancelled_receipt(conn, key, row, branch_map, batch_id):
 
 def _restore_cancelled_receipt(conn, key, import_hash, status):
     archived = conn.execute("""
-        SELECT id, receipt_printed, receipt_printed_cents FROM cancelled_receipts
+        SELECT id, receipt_printed, receipt_printed_cents, receipt_removed FROM cancelled_receipts
         WHERE order_number=? AND received_day=?
     """, key).fetchone()
     if not archived:
@@ -17985,8 +17987,10 @@ def _restore_cancelled_receipt(conn, key, import_hash, status):
     order_id = conn.execute('SELECT id FROM orders_report WHERE import_hash=?', (import_hash,)).fetchone()[0]
     # Новая строка уже получила начальное событие от триггера. Заменяем его
     # полной историей с переходом из отмены в актуальный статус.
-    conn.execute('UPDATE orders_report SET receipt_printed=?, receipt_printed_cents=? WHERE id=?',
-                 (archived['receipt_printed'], archived['receipt_printed_cents'], order_id))
+    # Убранный при отмене чек при возобновлении заказа нужно напечатать заново.
+    if not archived['receipt_removed']:
+        conn.execute('UPDATE orders_report SET receipt_printed=?, receipt_printed_cents=? WHERE id=?',
+                     (archived['receipt_printed'], archived['receipt_printed_cents'], order_id))
     conn.execute('DELETE FROM order_receipt_history WHERE order_id=?', (order_id,))
     conn.execute(f"""
         INSERT INTO order_receipt_history(order_id, {_RECEIPT_EVENT_FIELDS})
@@ -20327,7 +20331,7 @@ def _render_order_receipts(sheet):
             params.append(phone + '%')
         conditions = ' AND '.join(where)
         source = "FROM orders_report INDEXED BY idx_orders_report_delivery WHERE " + conditions
-        cancelled_source = "FROM cancelled_receipts WHERE " + conditions
+        cancelled_source = "FROM cancelled_receipts WHERE receipt_printed=1 AND receipt_removed=0 AND " + conditions
         cancelled = conn.execute("SELECT COUNT(*) " + cancelled_source, params).fetchone()[0]
         # SQLite lower() не приводит кириллицу к нижнему регистру. Используем
         # нормализацию дашборда, включая заказы без статуса в «В работе».
@@ -20394,8 +20398,11 @@ def _render_receipt_history(order_id, sheet):
         cancelled = request.args.get('cancelled') == '1'
         orders, history = (('cancelled_receipts', 'cancelled_receipt_history') if cancelled
                            else ('orders_report', 'order_receipt_history'))
+        if cancelled:
+            scope = f'receipt_printed=1 AND {scope}'
         order = conn.execute(f"""
             SELECT order_number, status, receipt_printed, receipt_printed_cents,
+                   {'receipt_removed' if cancelled else '0'} AS receipt_removed,
                    {_RECEIPT_CENTS_SQL} AS amount_cents FROM {orders} WHERE id=? AND {scope}
         """, [order_id, *ids]).fetchone()
         if not order:
@@ -20406,6 +20413,41 @@ def _render_receipt_history(order_id, sheet):
             FROM {history} WHERE order_id=? ORDER BY id DESC
         """, (order_id,)).fetchall()
     return render_template('_order_receipt_history.html', order=order, events=events, cancelled=cancelled)
+
+
+@app.post(_SHIFT_RECEIPTS_PATH + '/cancelled/<int:order_id>/removed')
+@login_required
+def shift_set_receipt_removed(order_id, **sheet):
+    return _save_receipt_removed(order_id, sheet)
+
+
+@app.post('/reports/order-receipts/cancelled/<int:order_id>/removed')
+@login_required
+@menu_permission_required('order_receipts')
+def set_receipt_removed(order_id):
+    return _save_receipt_removed(order_id, {})
+
+
+def _save_receipt_removed(order_id, sheet):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('removed') is not True:
+        return jsonify(error='Подтвердите, что чек убран.'), 400
+    with get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        scope, ids = _receipt_access_scope(conn, sheet)
+        order = conn.execute(f"""
+            SELECT receipt_removed FROM cancelled_receipts
+            WHERE id=? AND receipt_printed=1 AND {scope}
+        """, [order_id, *ids]).fetchone()
+        if not order:
+            return jsonify(error='Чек недоступен. Обновите список.'), 404
+        if not order['receipt_removed']:
+            conn.execute('UPDATE cancelled_receipts SET receipt_removed=1 WHERE id=?', (order_id,))
+            conn.execute("""
+                INSERT INTO cancelled_receipt_history(order_id, kind, status, user_id, user_name)
+                VALUES (?, 'unprinted', 'Отменён', ?, ?)
+            """, (order_id, session['user_id'], session.get('full_name')))
+    return jsonify(removed=True)
 
 
 @app.post(_SHIFT_RECEIPTS_PATH + '/<int:order_id>/printed')

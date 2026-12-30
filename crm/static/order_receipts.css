@@ -62,8 +62,8 @@
 .receipts .receipt-mark[aria-pressed=true] { color: #247250; background: #eaf6ef; border-color: #b8e2ca; }
 .receipts .receipt-mark:hover { border-color: currentColor; }
 .receipt-action { display: grid; text-align: center; gap: 4px; }
-.receipts .receipt-mark.needs-reprint { background: #fff0f1; color: #b71d32; border-color: #f6a7b2; padding-inline: 6px; }
-.receipts .receipt-mark.needs-reprint:hover { border-color: #b71d32; }
+.receipts .receipt-mark:is(.needs-reprint, .receipt-remove) { background: #fff0f1; color: #b71d32; border-color: #f6a7b2; padding-inline: 6px; }
+.receipts .receipt-mark:is(.needs-reprint, .receipt-remove):hover { border-color: #b71d32; }
 .receipt-warning { color: #ce112d; font-size: 13px; font-weight: 750; }
 @media (max-width: 1050px) {
     .receipt-grid { grid-template-columns: 1fr 1.6fr 1.3fr 1fr 1fr 1.1fr 137px; gap: 9px; padding-inline: 14px; }

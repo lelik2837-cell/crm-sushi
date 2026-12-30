@@ -35,7 +35,7 @@
         <span role="status"><i class="bi bi-x-circle"></i> Отменено <b>{{ counts.cancelled }}</b></span>
         {% if counts.cancelled or only_cancelled %}
         <button type="button" class="btn" id="receipt-cancelled-toggle"
-                aria-label="{{ 'Назад к заказам' if only_cancelled else 'Показать отменённые заказы' }}"
+                aria-label="{{ 'Назад к заказам' if only_cancelled else 'Показать отменённые заказы с распечатанными чеками' }}"
                 data-target="{{ previous if only_cancelled else 'cancelled' }}">
             {{ 'Назад' if only_cancelled else 'Показать' }}
         </button>
@@ -79,7 +79,13 @@
         {% set replace = r.receipt_printed and r.receipt_printed_cents != r.amount_cents %}
         <div class="receipt-action">
             {% if only_cancelled %}
-            <span class="sn-muted sn-small">{{ 'Был распечатан' if r.receipt_printed else 'Печать не нужна' }}</span>
+            <button class="btn receipt-mark receipt-remove" type="button" id="receipt-remove-{{ r.id }}"
+                    data-url="{{ url_for('shift_set_receipt_removed' if sheet else 'set_receipt_removed', order_id=r.id, **sheet) }}"
+                    aria-label="Отмена, подтвердить, что чек заказа № {{ r.order_number }} убран" aria-pressed="false">
+                <i class="bi bi-square"></i><i class="bi bi-check-square-fill"></i>
+                <span>Отмена</span>
+            </button>
+            <strong class="receipt-warning">Убрать чек!</strong>
             {% else %}
             <button class="btn receipt-mark{{ ' needs-reprint' if replace }}" type="button" id="receipt-{{ r.id }}"
                     data-url="{{ url_for('shift_set_receipt_printed' if sheet else 'set_receipt_printed', order_id=r.id, **sheet) }}" data-cents="{{ r.amount_cents }}"
@@ -104,6 +110,6 @@
 {% else %}
 <div class="sn-panel sn-empty">
     <i class="bi bi-receipt"></i>
-    <h3>{% if only_cancelled %}Отменённых заказов нет{% elif not counts.active and not counts.done and counts.cancelled %}Все заказы отменены{% elif not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif only_unprinted %}Все чеки распечатаны{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
+    <h3>{% if only_cancelled %}Нет чеков, которые нужно убрать{% elif not counts.active and not counts.done and counts.cancelled %}Все заказы отменены{% elif not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif only_unprinted %}Все чеки распечатаны{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
 </div>
 {% endif %}

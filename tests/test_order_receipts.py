@@ -253,8 +253,9 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertIn('>1012</strong>', html)
         self.assertIn('data-target="transit"', html)
         self.assertIn('>Отменён</span>', html)
-        self.assertIn('Был распечатан', html)
-        self.assertNotIn('receipt-mark', html)
+        self.assertIn('>Отмена</span>', html)
+        self.assertIn('>Убрать чек!</strong>', html)
+        self.assertNotIn('/printed"', html)
         self.assertNotIn('Заменить чек!', html)
         history = f'/reports/order-receipts/{cancelled_id}/history?cancelled=1'
         self.assertIn(history, html)
@@ -274,12 +275,56 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertEqual(events.count('В пути → Отменён'), 1)
         self.assertEqual(self.client.get(history).status_code, 404)
 
+    def test_cancelled_receipt_requires_print_and_removal_survives_import(self):
+        self.mark(0, True)
+        self.mark(0, False)
+        self.ingest('Отмена')
+        self.assertIn('Отменено <b>0</b>', self.report())
+        self.assertNotIn('<article ', self.report(status='cancelled'))
+        with self.module.get_db() as conn:
+            unseen = conn.execute('SELECT id FROM cancelled_receipts').fetchone()[0]
+        self.assertEqual(self.client.post(f'/reports/order-receipts/cancelled/{unseen}/removed',
+                                          json={'removed': True}).status_code, 404)
+        self.ingest('Принят')
+        self.mark(0, True)
+        self.ingest('Отмена')
+        with self.module.get_db() as conn:
+            cancelled = conn.execute('SELECT id FROM cancelled_receipts').fetchone()[0]
+        url = f'/reports/order-receipts/cancelled/{cancelled}/removed'
+        self.assertIn(url, self.report(status='cancelled'))
+        for value in [False, 'true', 1, None]:
+            self.assertEqual(self.client.post(url, json={'removed': value}).status_code, 400)
+        with self.client.session_transaction() as session:
+            session.update(role='admin', branch_ids=[self.b])
+        self.assertEqual(self.client.post(url, json={'removed': True}).status_code, 302)
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE role_menu_permissions SET visible=1 WHERE role='admin' AND item_code='order_receipts'")
+        self.assertEqual(self.client.post(url, json={'removed': True}).status_code, 404)
+        with self.client.session_transaction() as session:
+            session.update(role='owner', full_name='Анна')
+        for _ in range(2):
+            self.assertEqual(self.client.post(url, json={'removed': True}).get_json(), {'removed': True})
+        self.ingest('Отмена')
+        self.assertIn('Отменено <b>0</b>', self.report())
+        self.assertNotIn('<article ', self.report(status='cancelled'))
+        history = self.client.get(f'/reports/order-receipts/{cancelled}/history?cancelled=1').get_data(as_text=True)
+        self.assertEqual(history.count('Чек убран после отмены'), 1)
+        self.assertIn('Анна', history)
+        self.ingest('В пути')
+        self.assertIn('>1012</strong>', self.report(status='unprinted'))
+        self.assertIn('Чек убран после отмены', self.history(0).get_data(as_text=True))
+        self.assertEqual(self.client.post(url, json={'removed': True}).status_code, 404)
+
     def test_manual_cancelled_import_is_paginated_and_not_in_sales(self):
         with self.module.get_db() as conn:
             conn.execute("INSERT INTO branch_raw_map(branch_raw,branch_id) VALUES('Запад',?)", (self.b,))
         csv = 'Номер заказа;Подразделение;Время приема;Тип заказа;К оплате;Статус;Дата и время доставки\n'
         csv += ''.join(f'{num};Запад;29.12.2026 12:00;Доставка;100;Отмена;30.12.2026 15:00\n'
                        for num in range(3000, 3151))
+        live = csv.replace(';Отмена;', ';Принят;')
+        self.client.post('/orders-report/import', data={'orders_file': (io.BytesIO(live.encode()), 'live.csv')})
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE orders_report SET receipt_printed=1, receipt_printed_cents=10000 WHERE branch_raw='Запад'")
         response = self.client.post('/orders-report/import', data={'orders_file': (io.BytesIO(csv.encode()), 'test.csv')})
         self.assertEqual(response.status_code, 302)
         self.assertIn('Отменено <b>151</b>', self.report(branch_ids=self.b))
@@ -295,6 +340,7 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertIn('Отменено <b>0</b>', self.report(status='cancelled', branch_ids=self.b))
 
     def test_webhook_new_cancellations_only_and_incomplete_data(self):
+        self.mark(0, True)
         with self.module.get_db() as conn:
             conn.execute("INSERT INTO api_orders_tokens(token) VALUES('test-cancel')")
             conn.execute("INSERT INTO branch_raw_map(branch_raw,branch_id) VALUES('Центр',?)", (self.a,))
@@ -313,10 +359,11 @@ T1012;;29.12.2026 12:00;;;Отмена;;
             self.assertTrue(result['ok'])
             self.assertEqual(result['removed'], removed)
         html = self.report(status='cancelled', branch_ids=self.a)
-        self.assertEqual(html.count('<article '), 2)
-        self.assertIn('>9999</strong>', html)
+        self.assertEqual(html.count('<article '), 1)
+        self.assertIn('Отменено <b>1</b>', html)
+        self.assertNotIn('>9999</strong>', html)
         self.assertIn('>1012</strong>', html)
-        self.assertIn('Печать не нужна', html)
+        self.assertIn('Убрать чек!', html)
         self.assertIn('1 250,50 ₽', html)
         self.assertIn('14:45', html)
         self.assertIn('+7-900-000-0001', html)
@@ -480,6 +527,12 @@ T1012;;29.12.2026 12:00;;;Отмена;;
         self.assertEqual(self.client.get(first + archived).status_code, 200)
         self.assertEqual(self.client.get(second + archived).status_code, 404)
         self.assertEqual(self.client.get('/reports/order-receipts' + archived).status_code, 302)
+        removal = f'/cancelled/{archive_id}/removed'
+        self.assertIn(first + removal, html)
+        self.assertEqual(self.client.post(second + removal, json={'removed': True}).status_code, 404)
+        self.assertEqual(self.client.post(first.replace('12-30', '12-31') + removal, json={'removed': True}).status_code, 404)
+        self.assertEqual(self.client.post(first + removal, json={'removed': True}).status_code, 200)
+        self.assertIn('Чек убран после отмены', self.client.get(first + archived).get_data(as_text=True))
         self.ingest('В пути')
         order = self.ids[0]
         self.assertEqual(self.client.get(first.replace('12-30', '12-31')).status_code, 404)

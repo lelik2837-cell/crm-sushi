@@ -142,11 +142,13 @@
         button.disabled = true;
         const historyButton = button.closest('article').querySelector('.receipt-history');
         historyButton.disabled = true;
+        const removing = button.classList.contains('receipt-remove');
         const printed = button.getAttribute('aria-pressed') !== 'true';
+        const payload = removing ? {removed: true} : {printed, amount_cents: Number(button.dataset.cents)};
         try {
             const response = await fetch(button.dataset.url, {
                 method: 'POST', redirect: 'error', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({printed, amount_cents: Number(button.dataset.cents)})
+                body: JSON.stringify(payload)
             });
             const result = await response.json();
             if (response.status === 409 || response.status === 404) {
@@ -154,10 +156,10 @@
                 refreshPending = true;
                 return;
             }
-            if (!response.ok || result.printed !== printed) throw new Error(result.error);
+            if (!response.ok || (removing ? result.removed !== true : result.printed !== printed)) throw new Error(result.error);
             // Пересчитываем остаток по всем страницам и пополняем текущую страницу.
             refreshPending = true;
-            if (printed && document.getElementById('status-unprinted').checked) {
+            if (removing || (printed && document.getElementById('status-unprinted').checked)) {
                 button.closest('article').remove();
                 return;
             }
