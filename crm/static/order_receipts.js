@@ -14,7 +14,7 @@
     let loading;
     let errorTimer;
     let searchTimer;
-    let searchPending = false;
+    let refreshPending = false;
 
     function maskPhone() {
         const digits = value => value.replace(/\D/g, '').replace(/^[78]/, '').slice(0, 10);
@@ -36,7 +36,7 @@
         if (number.value.trim()) url.searchParams.set('number', number.value.trim());
         else url.searchParams.delete('number');
         history.replaceState(history.state, '', url);
-        searchPending = true;
+        refreshPending = true;
         searchTimer = setTimeout(updateList, number.value || phone.value ? 150 : 0);
     }
 
@@ -50,6 +50,7 @@
     // При смене даты, категории или страницы телефон остаётся только в теле запроса.
     form.addEventListener('formdata', event => {
         if (!phone.value) event.formData.delete('phone');
+        if (event.formData.get('status') !== 'unprinted') event.formData.delete('return_status');
     });
     form.addEventListener('submit', event => {
         clearTimeout(searchTimer);
@@ -84,7 +85,7 @@
             if (!response.ok) throw new Error();
             const html = await response.text();
             if (request.signal.aborted) return;
-            searchPending = false;
+            refreshPending = false;
             const focused = list.contains(document.activeElement) && document.activeElement.id;
             list.innerHTML = html;
             if (focused) document.getElementById(focused)?.focus({preventScroll: true});
@@ -125,6 +126,12 @@
     });
 
     list.addEventListener('click', async event => {
+        const toggle = event.target.closest('#receipt-check-toggle');
+        if (toggle) {
+            document.getElementById('status-' + toggle.dataset.target).checked = true;
+            form.requestSubmit();
+            return;
+        }
         const history = event.target.closest('.receipt-history');
         if (history) return showHistory(history);
         const button = event.target.closest('.receipt-mark');
@@ -144,10 +151,16 @@
             const result = await response.json();
             if (response.status === 409) {
                 showError(result.error);
-                searchPending = true;
+                refreshPending = true;
                 return;
             }
             if (!response.ok || result.printed !== printed) throw new Error(result.error);
+            // Пересчитываем остаток по всем страницам и пополняем текущую страницу.
+            refreshPending = true;
+            if (printed && document.getElementById('status-unprinted').checked) {
+                button.closest('article').remove();
+                return;
+            }
             button.setAttribute('aria-pressed', String(printed));
             if (button.classList.contains('needs-reprint')) {
                 button.classList.remove('needs-reprint');
@@ -162,12 +175,12 @@
             button.disabled = false;
             historyButton.disabled = false;
             saving--;
-            if (searchPending) updateList();
+            if (refreshPending) updateList();
         }
     });
 
     refresh.addEventListener('click', updateList);
-    dialog.addEventListener('close', () => { if (searchPending) updateList(); });
-    document.addEventListener('visibilitychange', () => { if (searchPending) updateList(); });
+    dialog.addEventListener('close', () => { if (refreshPending) updateList(); });
+    document.addEventListener('visibilitychange', () => { if (refreshPending) updateList(); });
     setInterval(updateList, 60000);
 })();

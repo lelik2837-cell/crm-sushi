@@ -275,6 +275,33 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertIn('Выполненных заказов пока нет', self.report(branch_ids=self.a, status='done'))
         self.assertIn('Заказов в пути нет', self.report(number='1014', status='transit'))
 
+    def test_receipt_check_includes_missing_and_changed_checks_across_statuses(self):
+        self.assertIn('Не распечатано <b>3</b>', self.report(status='transit'))
+        self.ingest('Выполнен')
+        self.assertIn('>1012</strong>', self.report(status='unprinted'))
+        self.mark(0, True)
+        self.mark(2, True)
+        self.ingest('Выполнен', '1250,51')
+        self.assertIn('Не распечатано <b>2</b>', self.report(status='done'))
+        pending = self.report(status='unprinted', return_status='done', list=1)
+        self.assertIn('data-target="done"', pending)
+        self.assertIn('>1012</strong>', pending)
+        self.assertIn('Перепечатать', pending)
+        self.assertNotIn('>1013</strong>', pending)
+        self.assertIn('>1014</strong>', pending)
+        self.assertIn('Не распечатано <b>1</b>', self.phone_search('900', status='unprinted'))
+        self.assertIn('Всё распечатано', self.report(number='1013'))
+        self.assertIn('receipt-check empty', self.report(number='9999'))
+        self.mark(0, True, amount_cents=125051)
+        self.mark(3, True)
+        ready = self.report(status='unprinted', return_status='invalid')
+        self.assertIn('Всё распечатано', ready)
+        self.assertIn('data-target="active"', ready)
+        self.assertNotIn('<article ', ready)
+        self.assertNotIn('receipt-check-toggle', self.report())
+        self.mark(2, False)
+        self.assertIn('Не распечатано <b>1</b>', self.report())
+
     def test_active_pages_include_orders_without_status(self):
         with self.module.get_db() as conn:
             conn.executemany("""INSERT INTO orders_report
@@ -288,6 +315,10 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertIn('data-count="active">152</b>', html)
         self.assertIn('data-count="done">0</b>', html)
         self.assertIn('data-count="transit">0</b>', html)
+        pending = self.report(status='unprinted', type='pickup', page=2)
+        self.assertIn('Не распечатано <b>151</b>', pending)
+        self.assertEqual(pending.count('<article '), 1)
+        self.assertIn('>2150</strong>', pending)
         self.assertIn('0 из 151 · 0 из 0 ₽ · 0% по количеству', self.progress_at('2026-12-30 14:30:00'))
 
     def test_mark_survives_sync_and_is_specific_to_order(self):
@@ -322,6 +353,7 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertNotIn('<article ', self.phone_search('9000000002', branch_ids=self.b))
         self.assertEqual(self.mark(0, 'false').status_code, 400)
         self.assertEqual(self.mark(0, True).status_code, 200)
+        self.assertIn('Всё распечатано', self.report(status='unprinted', branch_ids=[self.a, self.b]))
         self.assertEqual(self.history(0).status_code, 200)
         self.assertEqual(self.history(2).status_code, 404)
         self.assertEqual(self.history(3).status_code, 404)

@@ -20136,8 +20136,11 @@ def _receipt_phone_digits(raw):
 @menu_permission_required('order_receipts')
 def order_receipts():
     state = request.args.get('status')
-    if state not in ('transit', 'done'):
+    if state not in ('transit', 'done', 'unprinted'):
         state = 'active'
+    previous = request.args.get('return_status') if state == 'unprinted' else state
+    if previous not in ('transit', 'done'):
+        previous = 'active'
     number = request.args.get('number', '').strip()
     phone = _receipt_phone_digits(request.form.get('phone'))
     with get_db() as conn:
@@ -20164,13 +20167,18 @@ def order_receipts():
         conn.create_function('norm_status', 1, _norm_status)
         done = "norm_status(status) = 'выполнен'"
         transit = "norm_status(status) = 'в пути'"
-        total, completed, en_route = conn.execute(f"""
-            SELECT COUNT(*), COUNT(CASE WHEN {done} THEN 1 END), COUNT(CASE WHEN {transit} THEN 1 END)
+        # Чеки проверяем во всех статусах, до пагинации. После изменения суммы
+        # старый чек также требует печати, даже если заказ уже выполнен.
+        unprinted = f'(receipt_printed=0 OR receipt_printed_cents IS NOT {_RECEIPT_CENTS_SQL})'
+        total, completed, en_route, pending = conn.execute(f"""
+            SELECT COUNT(*), COUNT(CASE WHEN {done} THEN 1 END), COUNT(CASE WHEN {transit} THEN 1 END),
+                   COUNT(CASE WHEN {unprinted} THEN 1 END)
             {source}
         """, params).fetchone()
         # Заказы в пути входят также в общее число заказов в работе.
-        counts = dict(active=total - completed, transit=en_route, done=completed)
-        source += ' AND ' + {'active': f'NOT ({done})', 'transit': transit, 'done': done}[state]
+        counts = dict(active=total - completed, transit=en_route, done=completed, unprinted=pending)
+        source += ' AND ' + {'active': f'NOT ({done})', 'transit': transit, 'done': done,
+                             'unprinted': unprinted}[state]
         page_size = 150
         pages = max(1, math.ceil(counts[state] / page_size))
         page = min(pages, max(1, request.args.get('page', 1, type=int)))
@@ -20182,7 +20190,8 @@ def order_receipts():
         """, [*params, page_size, (page - 1) * page_size]).fetchall()
 
     template = '_order_receipt_list.html' if request.args.get('list') == '1' else 'order_receipts.html'
-    return render_template(template, **filters, rows=rows, counts=counts, state=state, number=number, phone=phone,
+    return render_template(template, **filters, rows=rows, counts=counts, state=state, previous=previous,
+                           number=number, phone=phone,
                            branch_names={b['id']: b['name'] for b in selected}, page=page, pages=pages)
 
 

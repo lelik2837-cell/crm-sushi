@@ -6,6 +6,27 @@
         <label class="btn" for="status-{{ key }}">{{ label }} <b data-count="{{ key }}">{{ counts[key] }}</b></label>
         {% endfor %}
     </div>
+    {% set only_unprinted = state == 'unprinted' %}
+    <div class="receipt-check {{ 'pending' if counts.unprinted else 'ready' if counts.active or counts.done else 'empty' }}">
+        <input type="radio" hidden form="po-filters" name="status" id="status-unprinted" value="unprinted"
+               {% if only_unprinted %}checked{% endif %}>
+        <input type="hidden" form="po-filters" name="return_status" value="{{ previous }}">
+        <span role="status">
+            {% if counts.unprinted %}
+            <i class="bi bi-printer"></i> Не распечатано <b>{{ counts.unprinted }}</b>
+            {% elif counts.active or counts.done %}
+            <i class="bi bi-check-circle-fill"></i> Всё распечатано
+            {% else %}
+            <i class="bi bi-receipt"></i> Нет заказов
+            {% endif %}
+        </span>
+        {% if counts.unprinted or only_unprinted %}
+        <button type="button" class="btn" id="receipt-check-toggle"
+                data-target="{{ previous if only_unprinted else 'unprinted' }}">
+            {{ 'Назад' if only_unprinted else 'Показать' }}
+        </button>
+        {% endif %}
+    </div>
     <span class="sn-muted sn-small">Обновлено в {{ now().strftime('%H:%M') }}</span>
 </div>
 {% if rows %}
@@ -65,6 +86,6 @@
 {% else %}
 <div class="sn-panel sn-empty">
     <i class="bi bi-receipt"></i>
-    <h3>{% if not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
+    <h3>{% if not counts.active and not counts.done %}Заказов по выбранным условиям нет{% elif only_unprinted %}Все чеки распечатаны{% elif state == 'active' %}Все заказы выполнены{% elif state == 'transit' %}Заказов в пути нет{% else %}Выполненных заказов пока нет{% endif %}</h3>
 </div>
 {% endif %}
