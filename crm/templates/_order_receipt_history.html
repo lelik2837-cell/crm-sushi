@@ -1,6 +1,10 @@
 <div class="receipt-summary">
     <span>{{ order.status or 'Нет статуса' }}</span>
+    {% if order.receipt_printed and order.receipt_printed_cents != order.amount_cents %}
+    <span class="receipt-warning">Заменить чек! {{ (order.receipt_printed_cents / 100)|money_cents }} ₽ → {{ (order.amount_cents / 100)|money_cents }} ₽</span>
+    {% else %}
     <span><i class="bi bi-printer"></i> {{ 'Распечатано' if order.receipt_printed else 'Без отметки' }}</span>
+    {% endif %}
 </div>
 {% if events %}
 <ol class="receipt-timeline">
@@ -12,7 +16,11 @@
             <strong>{% if event.previous_status %}{{ event.previous_status }} → {% endif %}{{ event.status or 'Нет статуса' }}</strong>
             <small>Статус заказа</small>
             {% else %}
+            {% if event.previous_amount_cents is not none %}
+            <strong>Чек перепечатан · {{ (event.previous_amount_cents / 100)|money_cents }} ₽ → {{ (event.amount_cents / 100)|money_cents }} ₽</strong>
+            {% else %}
             <strong>{{ 'Отметка «Распечатано» поставлена' if event.kind == 'printed' else 'Отметка «Распечатано» снята' }}</strong>
+            {% endif %}
             <small>{{ event.user_name or 'Сотрудник' }}</small>
             {% endif %}
         </div>

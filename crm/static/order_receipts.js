@@ -139,11 +139,23 @@
         try {
             const response = await fetch(button.dataset.url, {
                 method: 'POST', redirect: 'error', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({printed})
+                body: JSON.stringify({printed, amount_cents: Number(button.dataset.cents)})
             });
             const result = await response.json();
+            if (response.status === 409) {
+                showError(result.error);
+                searchPending = true;
+                return;
+            }
             if (!response.ok || result.printed !== printed) throw new Error(result.error);
             button.setAttribute('aria-pressed', String(printed));
+            if (button.classList.contains('needs-reprint')) {
+                button.classList.remove('needs-reprint');
+                button.querySelector('.bi-printer').classList.replace('bi-printer', 'bi-square');
+                button.querySelector('span').textContent = 'Распечатано';
+                button.setAttribute('aria-label', button.getAttribute('aria-label').replace('Перепечатать', 'Распечатано'));
+                button.parentElement.querySelector('.receipt-warning').remove();
+            }
         } catch (err) {
             showError('Не удалось сохранить отметку. Обновите список и попробуйте ещё раз.');
         } finally {

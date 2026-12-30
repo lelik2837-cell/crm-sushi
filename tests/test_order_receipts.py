@@ -37,9 +37,9 @@ class OrderReceiptsTests(unittest.TestCase):
                          "WHERE role='admin' AND item_code='order_receipts'")
         self.ingest('В пути')
 
-    def ingest(self, status):
+    def ingest(self, status, amount='1250,50'):
         csv = f"""Номер заказа;Подразделение;Время приема;Тип заказа;К оплате;Статус;Дата и время доставки;Телефон
-1012;Центр;29.12.2026 12:00;Доставка такси;1250,50;{status};30.12.2026 14:45;79000000001
+1012;Центр;29.12.2026 12:00;Доставка такси;{amount};{status};30.12.2026 14:45;79000000001
 1013;Север;30.12.2026 08:10;С собой;980;Приготовлен;30.12.2026 09:15;79000000002
 1014;Другой;30.12.2026 09:20;Доставка;640;Отложен;30.12.2026 15:10;
 1012;Центр;30.12.2026 23:30;Доставка;540;Принят;31.12.2026 00:00;79000000003
@@ -56,8 +56,8 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.get_data(as_text=True)
 
-    def mark(self, index, printed):
-        return self.client.post(f'/reports/order-receipts/{self.ids[index]}/printed', json={'printed': printed})
+    def mark(self, index, printed, **extra):
+        return self.client.post(f'/reports/order-receipts/{self.ids[index]}/printed', json={'printed': printed, **extra})
 
     def phone_search(self, phone, **filters):
         response = self.client.post('/reports/order-receipts',
@@ -85,6 +85,43 @@ class OrderReceiptsTests(unittest.TestCase):
 
     def history(self, index):
         return self.client.get(f'/reports/order-receipts/{self.ids[index]}/history')
+
+    def test_reprint_after_changed_amount_and_repeated_imports(self):
+        self.ingest('В пути', '1000')
+        self.assertNotIn('Перепечатать', self.report())
+        self.assertEqual(self.mark(0, True, amount_cents=100000).status_code, 200)
+        self.ingest('В пути', '1000,00')
+        self.assertNotIn('Заменить чек!', self.report())
+        self.ingest('В пути', '1000,01')
+        self.ingest('В пути', '1000,01')
+        html = self.report(list=1)
+        self.assertEqual(html.count('Заменить чек!'), 1)
+        self.assertIn('>Перепечатать</span>', html)
+        self.assertIn('data-cents="100001"', html)
+        self.assertIn('1 000 ₽ → 1 000,01 ₽', self.history(0).get_data(as_text=True))
+        self.assertNotIn('Заменить чек!', self.report(date='2026-12-31'))
+        self.ingest('Выполнен', '820')
+        self.assertIn('Заменить чек!', self.report(status='done'))
+        self.assertEqual(self.mark(0, True, amount_cents=100001).status_code, 409)
+        self.assertEqual(self.mark(0, False).status_code, 409)
+        self.assertEqual(self.mark(0, True).status_code, 409)
+        self.assertIn('Заменить чек!', self.report(status='done'))
+        for _ in range(2):
+            self.assertEqual(self.mark(0, True, amount_cents=82000).status_code, 200)
+        self.ingest('Выполнен', '820')
+        html = self.report(status='done')
+        self.assertNotIn('Заменить чек!', html)
+        self.assertIn('aria-pressed="true"', html)
+        history = self.history(0).get_data(as_text=True)
+        self.assertEqual(history.count('Чек перепечатан'), 1)
+        self.assertIn('1 000 ₽ → 820 ₽', history)
+        self.ingest('Выполнен', '0')
+        self.assertIn('Заменить чек!', self.report(status='done'))
+        self.ingest('Выполнен', '820')
+        self.assertNotIn('Заменить чек!', self.report(status='done'))
+        self.assertEqual(self.mark(0, False, amount_cents=82000).status_code, 200)
+        self.ingest('Выполнен', '850')
+        self.assertNotIn('Заменить чек!', self.report(status='done'))
 
     def progress_at(self, timestamp, **filters):
         with patch.object(self.module, 'datetime', wraps=datetime) as clock:

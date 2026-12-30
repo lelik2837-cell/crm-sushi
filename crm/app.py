@@ -1062,6 +1062,9 @@ def get_kpi_values(conn, branch_id, date_from, date_to):
     return vals
 
 
+_RECEIPT_CENTS_SQL = 'CAST(ROUND(COALESCE(amount, 0) * 100) AS INTEGER)'
+
+
 def init_db():
     with open(os.path.join(os.path.dirname(__file__), 'schema.sql')) as f:
         with get_db() as conn:
@@ -2476,6 +2479,18 @@ def init_db():
                 VALUES (NEW.id, 'status', OLD.status, NEW.status);
             END;
         """)
+        # При одновременном старте воркеров проверяем схему под блокировкой записи.
+        conn.execute('BEGIN IMMEDIATE')
+        if 'receipt_printed_cents' not in {r[1] for r in conn.execute('PRAGMA table_info(orders_report)')}:
+            # Для старых отметок известна только сумма на момент установки обновления.
+            conn.execute("ALTER TABLE orders_report ADD COLUMN receipt_printed_cents INTEGER")
+            conn.execute(f"""UPDATE orders_report SET receipt_printed_cents={_RECEIPT_CENTS_SQL}
+                             WHERE receipt_printed=1""")
+        history_cols = {r[1] for r in conn.execute('PRAGMA table_info(order_receipt_history)')}
+        for column in ('amount_cents', 'previous_amount_cents'):
+            if column not in history_cols:
+                conn.execute(f'ALTER TABLE order_receipt_history ADD COLUMN {column} INTEGER')
+        conn.commit()
         if 'source_raw' not in _or_cols:
             # «Источник заказа» из выгрузки (Оператор/Сайт/Приложение Android.../Зал/Касса
             # самообслуживания/Агрегатор и т.п., просьба пользователя 2026-09-13) — исходное
@@ -20161,6 +20176,7 @@ def order_receipts():
         page = min(pages, max(1, request.args.get('page', 1, type=int)))
         rows = conn.execute(f"""
             SELECT id, order_number, phone, branch_raw, branch_id, amount,
+                   {_RECEIPT_CENTS_SQL} AS amount_cents, receipt_printed_cents,
                    delivery_at, status, receipt_printed, {pickup} AS pickup, {delivery} AS delivery
             {source} ORDER BY delivery_at, id LIMIT ? OFFSET ?
         """, [*params, page_size, (page - 1) * page_size]).fetchall()
@@ -20182,12 +20198,13 @@ def order_receipt_history(order_id):
     with get_db() as conn:
         scope, ids = _receipt_access_scope(conn)
         order = conn.execute(f"""
-            SELECT order_number, status, receipt_printed FROM orders_report WHERE id=? AND {scope}
+            SELECT order_number, status, receipt_printed, receipt_printed_cents,
+                   {_RECEIPT_CENTS_SQL} AS amount_cents FROM orders_report WHERE id=? AND {scope}
         """, [order_id, *ids]).fetchone()
         if not order:
             abort(404)
         events = conn.execute("""
-            SELECT kind, previous_status, status, user_name,
+            SELECT kind, previous_status, status, user_name, previous_amount_cents, amount_cents,
                    strftime('%d.%m.%Y %H:%M:%S', created_at, '+7 hours') AS local_time
             FROM order_receipt_history WHERE order_id=? ORDER BY id DESC
         """, (order_id,)).fetchall()
@@ -20204,16 +20221,29 @@ def set_receipt_printed(order_id):
     with get_db() as conn:
         scope, ids = _receipt_access_scope(conn)
         printed = data['printed']
-        result = conn.execute(f"""
-            UPDATE orders_report SET receipt_printed=? WHERE id=? AND {scope} AND receipt_printed!=?
-        """, [printed, order_id, *ids, printed])
-        if result.rowcount:
-            conn.execute("""
-                INSERT INTO order_receipt_history(order_id, kind, user_id, user_name)
-                VALUES (?, ?, ?, ?)
-            """, (order_id, 'printed' if printed else 'unprinted', session['user_id'], session.get('full_name')))
-        elif not conn.execute(f'SELECT 1 FROM orders_report WHERE id=? AND {scope}', [order_id, *ids]).fetchone():
+        # Импорт не должен изменить сумму между проверкой и фиксацией печати.
+        conn.execute('BEGIN IMMEDIATE')
+        order = conn.execute(f"""
+            SELECT receipt_printed, receipt_printed_cents, {_RECEIPT_CENTS_SQL} AS amount_cents
+            FROM orders_report WHERE id=? AND {scope}
+        """, [order_id, *ids]).fetchone()
+        if not order:
             return jsonify(error='Заказ недоступен. Обновите список.'), 404
+        amount = order['amount_cents']
+        previous = order['receipt_printed_cents']
+        replace = order['receipt_printed'] and previous != amount
+        if (('amount_cents' in data and data['amount_cents'] != amount)
+                or (replace and (not printed or 'amount_cents' not in data))):
+            return jsonify(error='Сумма заказа изменилась. Проверьте чек ещё раз.'), 409
+        if printed != order['receipt_printed'] or replace:
+            conn.execute("""
+                UPDATE orders_report SET receipt_printed=?, receipt_printed_cents=? WHERE id=?
+            """, (printed, amount if printed else None, order_id))
+            conn.execute("""
+                INSERT INTO order_receipt_history(order_id, kind, user_id, user_name, amount_cents, previous_amount_cents)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (order_id, 'printed' if printed else 'unprinted', session['user_id'], session.get('full_name'),
+                  amount, previous if replace else None))
     return jsonify(printed=data['printed'])
 
 
