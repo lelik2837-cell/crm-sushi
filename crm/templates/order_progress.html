@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block title %}Выполнение заказов — Дашборд{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='order_progress.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='order_progress.css', v=2) }}">
 <main class="order-progress">
     <section class="op-clock">
         <div class="op-controls">
@@ -19,6 +19,14 @@
             </button>
         </div>
         <h1>Выполнение заказов</h1>
+        <div class="op-status-switch" role="group" aria-label="Статус заказов на графике">
+            {% for value, label, active in [('done', 'Выполнены', not prepared), ('prepared', 'Приготовлены', prepared)] %}
+            <label>
+                <input type="radio" class="visually-hidden" name="op-status" value="{{ value }}" {% if active %}checked{% endif %}>
+                <span>{{ label }}</span>
+            </label>
+            {% endfor %}
+        </div>
         <div><time id="op-time">{{ current.strftime('%H:%M:%S') }}</time> <span>НСК</span></div>
         <div class="op-sync" role="status"></div>
     </section>
@@ -28,5 +36,5 @@
 </main>
 {% endblock %}
 {% block scripts %}
-<script src="{{ url_for('static', filename='order_progress.js') }}"></script>
+<script src="{{ url_for('static', filename='order_progress.js', v=2) }}"></script>
 {% endblock %}

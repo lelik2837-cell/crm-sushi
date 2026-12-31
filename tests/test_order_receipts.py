@@ -177,6 +177,36 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertNotIn('740 ₽', filtered)
         self.assertNotIn('op-branches', filtered)
 
+    def test_dashboard_prepared_status_counts_current_stage_by_hour(self):
+        with self.module.get_db() as conn:
+            conn.execute("UPDATE orders_report SET delivery_at='2026-12-30 14:15:00' WHERE id IN (?, ?)",
+                         (self.ids[2], self.ids[3]))
+            conn.execute("UPDATE orders_report SET status='Выполнен' WHERE id=?", (self.ids[3],))
+        at = '2026-12-30 14:50:00'
+        html = self.progress_at(at, status='prepared')
+        self.assertIn('value="prepared" checked', html)
+        self.assertIn('На 14:00–14:59 · приготовлено <b>1 из 3</b>', html)
+        self.assertIn('14:00–14:59 · Приготовлено 1 из 3 · 980 из 2 870,50 ₽ · 34,1% по сумме', html)
+        self.assertIn('Другие статусы <b>1 890,50 ₽</b>', html)
+        self.assertNotIn('Просрочено', html)
+        self.assertIn('Все заказы прошли кухню', html)
+        for status in ('done', 'unknown'):
+            done = self.progress_at(at, status=status, partial=1)
+            self.assertIn('14:00–14:59 · Выполнено 1 из 3 · 640 из 2 870,50 ₽', done)
+        self.assertIn('Приготовлено 0 из 1', self.progress_at(at, status='prepared', branch_ids=self.a, partial=1))
+
+    def test_dashboard_prepared_manual_changes_and_free_orders(self):
+        self.ingest('Принят', '0')
+        filters = dict(branch_ids=self.a, status='prepared', partial=1)
+        at = '2026-12-30 15:00:00'
+        for marked, percent in ((True, 100), (False, 0)):
+            self.assertEqual(self.prepare(0, marked).status_code, 200)
+            html = self.progress_at(at, **filters)
+            self.assertIn(f'14:00–14:59 · Приготовлено {int(marked)} из 1 · 0 из 0 ₽ · {percent}% по количеству', html)
+            self.assertEqual('Просрочено 1 · с 14:45' in html, not marked)
+            self.assertIn('На 15:00–15:59 · приготовлено <b>0 из 0</b>', html)
+        self.assertIn('заказов нет', self.progress_at(at, date='2020-01-01', **filters))
+
     def test_dashboard_deadline_uses_planned_minute_across_dates(self):
         self.mark(0, True)
         self.assertIn('Успеваем', self.progress_at('2026-12-30 14:44:59', branch_ids=self.a))

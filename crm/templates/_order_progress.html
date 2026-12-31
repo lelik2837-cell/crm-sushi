@@ -1,28 +1,33 @@
+{% set status_label = 'Приготовлено' if prepared else 'Выполнено' %}
 {% macro progress_card(name, stat, overall=false) %}
-<article class="op-card {{ 'op-total' if overall }} {{ 'op-late' if stat.overdue else 'op-ok' if stat.total }}">
+<article class="op-card {{ 'op-prepared' if prepared }} {{ 'op-total' if overall }} {{ 'op-late' if stat.overdue else 'op-ok' if stat.total }}">
     <div class="op-heading">
         <h2>{{ name }}</h2>
         {% if stat.total %}
         <strong class="op-state">
-            {% if stat.overdue %}<i class="bi bi-exclamation-circle-fill"></i> Не успеваем
-            {% else %}<i class="bi bi-check-circle-fill"></i> Успеваем{% endif %}
+            {% if stat.overdue %}<i class="bi bi-exclamation-circle-fill"></i> {{ 'Кухня опаздывает' if prepared else 'Не успеваем' }}
+            {% else %}<i class="bi bi-check-circle-fill"></i> {{ 'Кухня успевает' if prepared else 'Успеваем' }}{% endif %}
         </strong>
         {% endif %}
     </div>
     {% if stat.total %}
     <div class="op-numbers">
-        <span>Выполнено <b>{{ stat.done }} из {{ stat.total }}</b></span>
+        <span>{{ status_label }}{{ ' за день' if prepared }} <b>{{ stat.matched }} из {{ stat.total }}</b></span>
         {% if stat.overdue %}<b>Просрочено {{ stat.overdue }} · с {{ stat.earliest }}</b>
         {% elif stat.earliest %}<span>Ближайший заказ к {{ stat.earliest }}</span>
-        {% else %}<span>Все заказы выполнены</span>{% endif %}
+        {% else %}<span>{{ 'Все заказы прошли кухню' if prepared else 'Все заказы выполнены' }}</span>{% endif %}
     </div>
+    {% if prepared and day == today %}
+    {% set this_hour = stat.hours.get(current.hour) %}
+    <div class="op-numbers"><span>На {{ current.strftime('%H') }}:00–{{ current.strftime('%H') }}:59 · приготовлено <b>{{ this_hour.matched if this_hour else 0 }} из {{ this_hour.total if this_hour else 0 }}</b></span></div>
+    {% endif %}
     <div class="receipt-hours {{ 'full-day' if start < 7 }}" role="group" aria-label="Выручка по часам, {{ name }}">
         {% for hour in range(start, 24) %}
         {% set cell = stat.hours.get(hour) %}
         {% set label = '%02d'|format(hour) %}
         {% set is_current = day == today and current.hour == hour %}
         {% if cell %}
-        {% set description %}{{ label }}:00–{{ label }}:59 · Выполнено {{ cell.done }} из {{ cell.total }} · {{ (cell.completed_amount / 100)|money_cents }} из {{ (cell.amount / 100)|money_cents }} ₽ · {{ ('%g'|format(cell.percent|round(1)))|replace('.', ',') }}% {{ 'по сумме' if cell.amount else 'по количеству' }}{% endset %}
+        {% set description %}{{ label }}:00–{{ label }}:59 · {{ status_label }} {{ cell.matched }} из {{ cell.total }} · {{ (cell.matched_amount / 100)|money_cents }} из {{ (cell.amount / 100)|money_cents }} ₽ · {{ ('%g'|format(cell.percent|round(1)))|replace('.', ',') }}% {{ 'по сумме' if cell.amount else 'по количеству' }}{% endset %}
         <button type="button" class="receipt-hour" aria-label="{{ description }}" {% if is_current %}aria-current="time"{% endif %}>
             <span class="receipt-bar" style="height:{{ cell.height|round(3) }}%">
                 <span style="height:{{ cell.percent|round(3) }}%"></span>
@@ -38,8 +43,8 @@
         {% endfor %}
     </div>
     <div class="op-legend">
-        <span>Выполнено <b>{{ stat.completed|money_cents }} ₽</b></span>
-        <span>В работе <b>{{ stat.remaining|money_cents }} ₽</b></span>
+        <span>{{ status_label }} <b>{{ stat.matched_amount|money_cents }} ₽</b></span>
+        <span>{{ 'Другие статусы' if prepared else 'В работе' }} <b>{{ stat.other_amount|money_cents }} ₽</b></span>
     </div>
     {% else %}
     <div class="op-empty"><i class="bi bi-calendar2"></i> На выбранную дату заказов нет</div>

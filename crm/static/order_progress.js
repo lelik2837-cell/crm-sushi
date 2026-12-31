@@ -64,6 +64,10 @@
         window.opBranchIds.forEach(id => url.searchParams.append('branch_ids', id));
         apply();
     };
+    document.querySelector('.op-status-switch').addEventListener('change', event => {
+        url.searchParams.set('status', event.target.value);
+        apply();
+    });
     day.addEventListener('change', () => {
         if (!day.value) return;
         url.searchParams.set('date', day.value);
