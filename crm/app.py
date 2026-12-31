@@ -20187,7 +20187,6 @@ def _order_progress(rows, cutoff, prepared):
     """Срок проверяем по минуте выдачи или доставки, выручку группируем по часу."""
     hours = {}
     overdue = total = matched = 0
-    target = 'приготовлен' if prepared else 'выполнен'
     earliest = None
     for row in rows:
         minute = row['minute']
@@ -20198,7 +20197,7 @@ def _order_progress(rows, cutoff, prepared):
         cell['total'] += n
         cell['amount'] += amount
         status = row['status_key']
-        if status == target:
+        if status == 'выполнен' or (prepared and status == 'приготовлен'):
             matched += n
             cell['matched'] += n
             cell['matched_amount'] += amount

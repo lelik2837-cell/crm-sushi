@@ -177,7 +177,7 @@ class OrderReceiptsTests(unittest.TestCase):
         self.assertNotIn('740 ₽', filtered)
         self.assertNotIn('op-branches', filtered)
 
-    def test_dashboard_prepared_status_counts_current_stage_by_hour(self):
+    def test_dashboard_prepared_includes_completed_orders_by_hour(self):
         with self.module.get_db() as conn:
             conn.execute("UPDATE orders_report SET delivery_at='2026-12-30 14:15:00' WHERE id IN (?, ?)",
                          (self.ids[2], self.ids[3]))
@@ -185,15 +185,20 @@ class OrderReceiptsTests(unittest.TestCase):
         at = '2026-12-30 14:50:00'
         html = self.progress_at(at, status='prepared')
         self.assertIn('value="prepared" checked', html)
-        self.assertIn('На 14:00–14:59 · приготовлено <b>1 из 3</b>', html)
-        self.assertIn('14:00–14:59 · Приготовлено 1 из 3 · 980 из 2 870,50 ₽ · 34,1% по сумме', html)
-        self.assertIn('Другие статусы <b>1 890,50 ₽</b>', html)
+        self.assertIn('Приготовлено за день <b>2 из 3</b>', html)
+        self.assertIn('На 14:00–14:59 · приготовлено <b>2 из 3</b>', html)
+        self.assertIn('14:00–14:59 · Приготовлено 2 из 3 · 1 620 из 2 870,50 ₽ · 56,4% по сумме', html)
+        self.assertIn('Другие статусы <b>1 250,50 ₽</b>', html)
         self.assertNotIn('Просрочено', html)
         self.assertIn('Все заказы прошли кухню', html)
         for status in ('done', 'unknown'):
             done = self.progress_at(at, status=status, partial=1)
             self.assertIn('14:00–14:59 · Выполнено 1 из 3 · 640 из 2 870,50 ₽', done)
         self.assertIn('Приготовлено 0 из 1', self.progress_at(at, status='prepared', branch_ids=self.a, partial=1))
+        for status in ('Приготовлен', 'Выполнен'):
+            self.ingest(status)
+            branch = self.progress_at(at, status='prepared', branch_ids=self.a, partial=1)
+            self.assertIn('14:00–14:59 · Приготовлено 1 из 1 · 1 250,50 из 1 250,50 ₽', branch)
 
     def test_dashboard_prepared_manual_changes_and_free_orders(self):
         self.ingest('Принят', '0')
